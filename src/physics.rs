@@ -5000,6 +5000,220 @@ impl SspPathwayDeltaReport {
     }
 }
 
+/// Risk regime for an Earth-system tipping element under a given SSP trajectory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum TippingStatus {
+    Safe,
+    Approaching,
+    Crossed,
+}
+
+impl TippingStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            TippingStatus::Safe => "Safe",
+            TippingStatus::Approaching => "Approaching",
+            TippingStatus::Crossed => "Crossed",
+        }
+    }
+}
+
+/// Quantitative threshold crossing assessment for a single climate tipping element (Armstrong McKay et al., 2022).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct TippingElementAssessment {
+    pub element_id: String,
+    pub name: String,
+    pub region: String,
+    pub threshold_gmst_c: f64,
+    pub peak_gmst_c: f64,
+    pub peak_year: f64,
+    pub crossing_year: Option<f64>,
+    pub margin_to_threshold_c: f64,
+    pub status: TippingStatus,
+}
+
+/// Complete SSP tipping-element crossing-year and overshoot audit report (`1950..=target_year`).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct TippingAuditReport {
+    pub scenario: String,
+    pub target_year: f64,
+    pub target_gmst_c: f64,
+    pub target_co2_ppm: f64,
+    pub target_omega_aragonite: f64,
+    pub crossed_count: usize,
+    pub approaching_count: usize,
+    pub elements: Vec<TippingElementAssessment>,
+}
+
+/// Evaluates 7 peer-reviewed global/regional climate tipping elements over `1950.0..=target_year`
+/// under `scenario`, computing crossing years, peak overshoot margins, and aragonite saturation.
+pub fn assess_tipping_points(scenario: SspScenario, target_year: f64) -> TippingAuditReport {
+    let end_yr = if target_year.is_finite() {
+        target_year.clamp(1950.0, 2100.0)
+    } else {
+        2100.0
+    };
+
+    let defs: [(&str, &str, &str, f64); 7] = [
+        ("coral_reefs", "Low-Latitude Warm-Water Coral Reefs", "Tropics", 1.20),
+        ("greenland_ice_sheet", "Greenland Ice Sheet Collapse", "Arctic", 1.50),
+        ("west_antarctic_ice", "West Antarctic Ice Sheet Instability", "Antarctic", 1.50),
+        ("boreal_permafrost", "Boreal Permafrost Abrupt Thaw", "NorthernHighLat", 1.50),
+        ("barents_sea_ice", "Barents / Arctic Sea-Ice Loss", "Arctic", 1.80),
+        ("amazon_dieback", "Amazon Rainforest Dieback", "Tropics", 3.50),
+        ("amoc_collapse", "Labrador / AMOC Convection Collapse", "NorthAtlantic", 4.00),
+    ];
+
+    let steps = ((end_yr - 1950.0).ceil() as usize).max(1);
+    let mut trajectory: Vec<(f64, f64)> = Vec::with_capacity(steps + 1);
+    let mut peak_gmst = f64::NEG_INFINITY;
+    let mut peak_year = 1950.0_f64;
+
+    for s in 0..=steps {
+        let yr = (1950.0 + (s as f64)).min(end_yr);
+        let co2 = scenario.co2_ppm_at_year(yr);
+        let gmst = transient_global_warming_c(co2);
+        if gmst > peak_gmst {
+            peak_gmst = gmst;
+            peak_year = yr;
+        }
+        trajectory.push((yr, gmst));
+    }
+
+    let target_co2 = scenario.co2_ppm_at_year(end_yr);
+    let target_gmst = transient_global_warming_c(target_co2);
+    let carb = solve_seawater_carbonate_chemistry(19.0, 35.0, target_co2, 0.0);
+
+    let mut elements = Vec::with_capacity(defs.len());
+    let mut crossed_count = 0usize;
+    let mut approaching_count = 0usize;
+
+    for &(id, name, region, thresh) in &defs {
+        let mut crossing_year = None;
+        for w in trajectory.windows(2) {
+            let (y0, g0) = w[0];
+            let (y1, g1) = w[1];
+            if g0 >= thresh {
+                crossing_year = Some(y0);
+                break;
+            }
+            if g0 < thresh && g1 >= thresh {
+                let frac = if (g1 - g0).abs() > 1.0e-9 {
+                    ((thresh - g0) / (g1 - g0)).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                crossing_year = Some(y0 + frac * (y1 - y0));
+                break;
+            }
+        }
+        if crossing_year.is_none() && peak_gmst >= thresh {
+            crossing_year = Some(peak_year);
+        }
+
+        let status = if crossing_year.is_some() {
+            crossed_count += 1;
+            TippingStatus::Crossed
+        } else if (thresh - peak_gmst) <= 0.35 {
+            approaching_count += 1;
+            TippingStatus::Approaching
+        } else {
+            TippingStatus::Safe
+        };
+
+        elements.push(TippingElementAssessment {
+            element_id: id.to_string(),
+            name: name.to_string(),
+            region: region.to_string(),
+            threshold_gmst_c: thresh,
+            peak_gmst_c: peak_gmst,
+            peak_year,
+            crossing_year,
+            margin_to_threshold_c: thresh - target_gmst,
+            status,
+        });
+    }
+
+    TippingAuditReport {
+        scenario: scenario.code().to_string(),
+        target_year: end_yr,
+        target_gmst_c: target_gmst,
+        target_co2_ppm: target_co2,
+        target_omega_aragonite: carb.omega_aragonite,
+        crossed_count,
+        approaching_count,
+        elements,
+    }
+}
+
+/// Evaluates tipping-point audits across all 5 IPCC SSP pathways (`SSP1-1.9` through `SSP5-8.5`).
+pub fn compare_all_ssp_tipping_audits(target_year: f64) -> Vec<TippingAuditReport> {
+    SspScenario::ALL
+        .iter()
+        .map(|&ssp| assess_tipping_points(ssp, target_year))
+        .collect()
+}
+
+impl TippingAuditReport {
+    pub fn to_json_pretty(&self) -> Result<String> {
+        Ok(serde_json::to_string_pretty(self)?)
+    }
+
+    pub fn to_csv(&self) -> String {
+        let mut out = String::from(
+            "scenario,target_year,element_id,name,region,threshold_gmst_c,peak_gmst_c,peak_year,crossing_year,margin_to_threshold_c,omega_aragonite,status\n",
+        );
+        for e in &self.elements {
+            let cross_str = e
+                .crossing_year
+                .map(|y| format!("{y:.1}"))
+                .unwrap_or_else(|| "never".to_string());
+            out.push_str(&format!(
+                "{},{:.1},{},\"{}\",{},{:.2},{:.3},{:.1},{},{:+.3},{:.3},{}\n",
+                self.scenario,
+                self.target_year,
+                e.element_id,
+                e.name,
+                e.region,
+                e.threshold_gmst_c,
+                e.peak_gmst_c,
+                e.peak_year,
+                cross_str,
+                e.margin_to_threshold_c,
+                self.target_omega_aragonite,
+                e.status.as_str(),
+            ));
+        }
+        out
+    }
+
+    pub fn format_table(&self) -> String {
+        let mut out = format!(
+            "=== TerraTwin Tipping-Element Threshold Audit ({}, Year {:.1}, ΔT={:+.2}°C, Ω_arag={:.2}) ===\n",
+            self.scenario, self.target_year, self.target_gmst_c, self.target_omega_aragonite
+        );
+        out.push_str(&format!(
+            "{:<38} {:>9} {:>9} {:>9} {:>12}\n",
+            "Tipping Element", "Thresh(C)", "CrossYr", "Margin(C)", "Status"
+        ));
+        for e in &self.elements {
+            let cross_str = e
+                .crossing_year
+                .map(|y| format!("{y:.1}"))
+                .unwrap_or_else(|| "—".to_string());
+            out.push_str(&format!(
+                "{:<38} {:>9.2} {:>9} {:>+9.2} {:>12}\n",
+                e.name,
+                e.threshold_gmst_c,
+                cross_str,
+                e.margin_to_threshold_c,
+                e.status.as_str(),
+            ));
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5038,5 +5252,39 @@ mod tests {
         assert!((nan_rep.year - 2100.0).abs() < 1e-9);
         let past_rep = compare_ssp_pathways(1900.0);
         assert!((past_rep.year - 1950.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn tipping_point_audit_orders_crossing_earlier_under_high_emissions_and_exports_json_csv() {
+        let low = assess_tipping_points(SspScenario::Ssp1_19, 2100.0);
+        let mid = assess_tipping_points(SspScenario::Ssp2_45, 2100.0);
+        let high = assess_tipping_points(SspScenario::Ssp5_85, 2100.0);
+
+        assert_eq!(high.elements.len(), 7);
+        assert!(
+            high.crossed_count > mid.crossed_count && mid.crossed_count > low.crossed_count,
+            "expected monotonic crossed tipping elements: low={}, mid={}, high={}",
+            low.crossed_count,
+            mid.crossed_count,
+            high.crossed_count
+        );
+        // Greenland (1.5 C) crosses earlier under SSP5-8.5 than SSP2-4.5
+        let gr_mid = mid.elements[1].crossing_year.expect("SSP2-4.5 crosses 1.5C");
+        let gr_high = high.elements[1].crossing_year.expect("SSP5-8.5 crosses 1.5C");
+        assert!(gr_high < gr_mid);
+        // AMOC (4.0 C) stays safe under SSP1-1.9 and SSP2-4.5
+        assert_eq!(low.elements[6].status, TippingStatus::Safe);
+        assert_eq!(mid.elements[6].status, TippingStatus::Safe);
+
+        let all = compare_all_ssp_tipping_audits(2100.0);
+        assert_eq!(all.len(), 5);
+
+        let csv = high.to_csv();
+        assert_eq!(csv.lines().count(), 8);
+        assert!(csv.contains("greenland_ice_sheet"));
+        let json = high.to_json_pretty().expect("serialize tipping audit");
+        let parsed: TippingAuditReport =
+            serde_json::from_str(&json).expect("deserialize tipping audit");
+        assert_eq!(parsed.elements.len(), 7);
     }
 }

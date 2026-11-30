@@ -27,7 +27,10 @@ use std::path::PathBuf;
 use std::time::Duration;
 use terratwin_climate_hub::{
     db::{ClimateDatabase, RetentionPolicy, ZarrCompressionCodec},
-    physics::{compare_ssp_pathways, SimulationConfig},
+    physics::{
+        assess_tipping_points, compare_all_ssp_tipping_audits, compare_ssp_pathways,
+        SimulationConfig,
+    },
     schema::{HubSchema, SspScenario},
     worker::{run_single_headless_cycle, BackgroundCoordinator},
 };
@@ -165,6 +168,22 @@ enum Commands {
         /// Target simulation year (1950.0 .. 2100.0)
         #[arg(long, default_value_t = 2100.0)]
         year: f64,
+        /// Output format (`table`, `json`, or `csv`)
+        #[arg(long, default_value = "table")]
+        format: String,
+        /// Optional output file path (writes stdout when omitted)
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
+
+    /// Audit climate tipping-element threshold crossing years & margins (`1950..=year`)
+    TippingAudit {
+        /// Target horizon year (1950.0 .. 2100.0)
+        #[arg(long, default_value_t = 2100.0)]
+        year: f64,
+        /// Audit all 5 IPCC SSP pathways (`SSP1-1.9` through `SSP5-8.5`) instead of only `--scenario`
+        #[arg(long, default_value_t = false)]
+        all_ssp: bool,
         /// Output format (`table`, `json`, or `csv`)
         #[arg(long, default_value = "table")]
         format: String,
@@ -367,6 +386,61 @@ fn main() -> Result<()> {
                 std::fs::write(out_path, &rendered)?;
                 info!(
                     "Wrote SSP pathway delta comparison ({}) to {}",
+                    format,
+                    out_path.display()
+                );
+            } else {
+                println!("{rendered}");
+            }
+            Ok(())
+        }
+
+        Some(Commands::TippingAudit {
+            year,
+            all_ssp,
+            format,
+            output,
+        }) => {
+            let fmt = format.trim().to_ascii_lowercase();
+            let rendered = if all_ssp {
+                let reports = compare_all_ssp_tipping_audits(year);
+                match fmt.as_str() {
+                    "json" => serde_json::to_string_pretty(&reports)?,
+                    "csv" => {
+                        let mut csv = String::from(
+                            "scenario,target_year,element_id,name,region,threshold_gmst_c,peak_gmst_c,peak_year,crossing_year,margin_to_threshold_c,omega_aragonite,status\n",
+                        );
+                        for rep in &reports {
+                            let part = rep.to_csv();
+                            if let Some((_, body)) = part.split_once('\n') {
+                                csv.push_str(body);
+                            }
+                        }
+                        csv
+                    }
+                    _ => reports
+                        .iter()
+                        .map(|r| r.format_table())
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                }
+            } else {
+                let rep = assess_tipping_points(ssp, year);
+                match fmt.as_str() {
+                    "json" => rep.to_json_pretty()?,
+                    "csv" => rep.to_csv(),
+                    _ => rep.format_table(),
+                }
+            };
+            if let Some(ref out_path) = output {
+                if let Some(parent) = out_path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                }
+                std::fs::write(out_path, &rendered)?;
+                info!(
+                    "Wrote climate tipping-element audit ({}) to {}",
                     format,
                     out_path.display()
                 );

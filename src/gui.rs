@@ -40,10 +40,11 @@ use crate::interp::{
     PressureExtrema,
 };
 use crate::physics::{
-    compare_ssp_pathways, compute_land_cryosphere_profile_from_grids_at_doy,
+    assess_tipping_points, compare_ssp_pathways, compute_land_cryosphere_profile_from_grids_at_doy,
     compute_ocean_ctd_profile_from_grids, compute_vertical_sounding_from_grids,
     elevation_slope_m_per_deg, regional_cmip6_delta_t_c, snapshot_regional_delta_t_c,
     synthetic_planetary_elevation_m, ClimateRegion, LandCryosphereProfile, SimulationConfig,
+    TippingStatus,
 };
 use crate::schema::{HubSchema, SspScenario};
 use crate::worker::{RunningWorkers, TelemetrySnapshot};
@@ -965,6 +966,41 @@ impl TerraTwinGuiApp {
         }
     }
 
+    fn export_tipping_audit_file(&mut self, as_csv: bool) {
+        let report = assess_tipping_points(self.sim_cfg.scenario, self.ssp_compare_year);
+        let ext = if as_csv { "csv" } else { "json" };
+        let filter_name = if as_csv { "CSV Table" } else { "JSON Report" };
+        if let Some(out_file) = rfd::FileDialog::new()
+            .set_title("Export Tipping-Element Threshold Audit")
+            .add_filter(filter_name, &[ext])
+            .set_file_name(format!(
+                "terratwin_tipping_audit_{}_{:.0}.{ext}",
+                self.sim_cfg.scenario.code(),
+                report.target_year
+            ))
+            .save_file()
+        {
+            let content = if as_csv {
+                Ok(report.to_csv())
+            } else {
+                report.to_json_pretty()
+            };
+            match content.and_then(|body| Ok(std::fs::write(&out_file, body)?)) {
+                Ok(()) => {
+                    self.export_status_msg = format!(
+                        "Tipping audit {} ({}) -> {}",
+                        ext.to_ascii_uppercase(),
+                        report.scenario,
+                        out_file.display()
+                    );
+                }
+                Err(e) => {
+                    self.export_status_msg = format!("Tipping audit export failed: {e}");
+                }
+            }
+        }
+    }
+
     fn apply_palette_command(&mut self, cmd: &PaletteAction) {
         let schema = self.workers.coordinator.schema().clone();
         match cmd {
@@ -1031,6 +1067,12 @@ impl TerraTwinGuiApp {
             }
             PaletteAction::ExportSspDeltaJson => {
                 self.export_ssp_delta_file(false);
+            }
+            PaletteAction::ExportTippingAuditCsv => {
+                self.export_tipping_audit_file(true);
+            }
+            PaletteAction::ExportTippingAuditJson => {
+                self.export_tipping_audit_file(false);
             }
             PaletteAction::ExportVisibleZarr => {
                 let (plat, plon) = self.pinned_coord;
@@ -1232,6 +1274,18 @@ impl TerraTwinGuiApp {
                 title: "Export SSP Delta Comparator JSON (SSP1-2.6 / 2-4.5 / 5-8.5)".into(),
                 subtitle: format!("Save structured SSP delta JSON report at year {:.0}", self.ssp_compare_year),
                 action: PaletteAction::ExportSspDeltaJson,
+            },
+            PaletteEntry {
+                category: "Export",
+                title: "Export Tipping-Point Threshold Audit CSV".into(),
+                subtitle: format!("Save 7 tipping-element crossing years for {} up to {:.0}", self.sim_cfg.scenario.code(), self.ssp_compare_year),
+                action: PaletteAction::ExportTippingAuditCsv,
+            },
+            PaletteEntry {
+                category: "Export",
+                title: "Export Tipping-Point Threshold Audit JSON".into(),
+                subtitle: format!("Save structured tipping-point audit JSON for {} up to {:.0}", self.sim_cfg.scenario.code(), self.ssp_compare_year),
+                action: PaletteAction::ExportTippingAuditJson,
             },
             PaletteEntry {
                 category: "Export",
@@ -1870,12 +1924,68 @@ impl TerraTwinGuiApp {
                             }
                         });
                     let mut export_ssp_fmt: Option<bool> = None;
+                    let mut export_tipping_fmt: Option<bool> = None;
                     ui.horizontal(|ui| {
                         if ui.small_button("Export SSP JSON...").clicked() {
                             export_ssp_fmt = Some(false);
                         }
                         if ui.small_button("Export SSP CSV...").clicked() {
                             export_ssp_fmt = Some(true);
+                        }
+                    });
+
+                    ui.separator();
+                    let tipping_rep =
+                        assess_tipping_points(self.sim_cfg.scenario, self.ssp_compare_year);
+                    ui.strong(format!(
+                        "Tipping-Point Audit ({}, Crossed {}/{})",
+                        tipping_rep.scenario,
+                        tipping_rep.crossed_count,
+                        tipping_rep.elements.len()
+                    ));
+                    egui::Grid::new("terratwin_tipping_audit_grid")
+                        .striped(true)
+                        .spacing([8.0, 2.0])
+                        .show(ui, |ui| {
+                            ui.small(egui::RichText::new("Element").strong());
+                            ui.small(egui::RichText::new("Thresh").strong());
+                            ui.small(egui::RichText::new("Cross").strong());
+                            ui.small(egui::RichText::new("Status").strong());
+                            ui.end_row();
+                            for el in &tipping_rep.elements {
+                                let short_name = match el.element_id.as_str() {
+                                    "coral_reefs" => "Coral Reefs",
+                                    "greenland_ice_sheet" => "Greenland Ice",
+                                    "west_antarctic_ice" => "WAIS",
+                                    "boreal_permafrost" => "Permafrost",
+                                    "barents_sea_ice" => "Arctic Ice",
+                                    "amazon_dieback" => "Amazon",
+                                    _ => "AMOC",
+                                };
+                                let cross_txt = el
+                                    .crossing_year
+                                    .map(|y| format!("{y:.0}"))
+                                    .unwrap_or_else(|| "Safe".to_string());
+                                let st_col = match el.status {
+                                    TippingStatus::Safe => Color32::from_rgb(52, 211, 153),
+                                    TippingStatus::Approaching => Color32::from_rgb(251, 191, 36),
+                                    TippingStatus::Crossed => Color32::from_rgb(248, 113, 113),
+                                };
+                                ui.small(short_name);
+                                ui.small(format!("{:.1}°C", el.threshold_gmst_c));
+                                ui.small(cross_txt);
+                                ui.small(
+                                    egui::RichText::new(el.status.as_str()).color(st_col),
+                                );
+                                ui.end_row();
+                            }
+                        });
+                    ui.horizontal(|ui| {
+                        if ui.small_button("Export Tipping JSON...").clicked() {
+                            export_tipping_fmt = Some(false);
+                        }
+                        if ui.small_button("Export Tipping CSV...").clicked() {
+                            export_tipping_fmt = Some(true);
                         }
                     });
 
@@ -1922,6 +2032,9 @@ impl TerraTwinGuiApp {
                         });
                     if let Some(as_csv) = export_ssp_fmt {
                         self.export_ssp_delta_file(as_csv);
+                    }
+                    if let Some(as_csv) = export_tipping_fmt {
+                        self.export_tipping_audit_file(as_csv);
                     }
                     ui.horizontal_wrapped(|ui| {
                         if ui.button("Export Zarr v3 Store...").clicked() {
@@ -4156,6 +4269,8 @@ enum PaletteAction {
     ResetCamera,
     ExportSspDeltaCsv,
     ExportSspDeltaJson,
+    ExportTippingAuditCsv,
+    ExportTippingAuditJson,
     ExportVisibleZarr,
 }
 
