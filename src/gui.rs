@@ -40,11 +40,12 @@ use crate::interp::{
     PressureExtrema,
 };
 use crate::physics::{
-    assess_tipping_points, compare_ssp_pathways, compute_land_cryosphere_profile_from_grids_at_doy,
+    assess_global_heat_hazards, assess_location_heat_hazard, assess_tipping_points,
+    compare_ssp_pathways, compute_land_cryosphere_profile_from_grids_at_doy,
     compute_ocean_ctd_profile_from_grids, compute_vertical_sounding_from_grids,
     elevation_slope_m_per_deg, regional_cmip6_delta_t_c, snapshot_regional_delta_t_c,
-    synthetic_planetary_elevation_m, ClimateRegion, LandCryosphereProfile, SimulationConfig,
-    TippingStatus,
+    synthetic_planetary_elevation_m, ClimateRegion, HeatHazardTier, LandCryosphereProfile,
+    SimulationConfig, TippingStatus,
 };
 use crate::schema::{HubSchema, SspScenario};
 use crate::worker::{RunningWorkers, TelemetrySnapshot};
@@ -153,6 +154,7 @@ pub struct TerraTwinGuiApp {
     command_palette_open: bool,
     command_palette_just_opened: bool,
     command_palette_query: String,
+    command_palette_cursor: usize,
     ssp_compare_year: f64,
     crosshair_inspector: bool,
     transect_mode: bool,
@@ -252,6 +254,7 @@ impl TerraTwinGuiApp {
             command_palette_open: false,
             command_palette_just_opened: false,
             command_palette_query: String::new(),
+            command_palette_cursor: 0,
             ssp_compare_year: 2100.0,
             crosshair_inspector: true,
             transect_mode: false,
@@ -1001,6 +1004,41 @@ impl TerraTwinGuiApp {
         }
     }
 
+    fn export_heat_audit_file(&mut self, as_csv: bool) {
+        let report = assess_global_heat_hazards(self.sim_cfg.scenario, self.ssp_compare_year);
+        let ext = if as_csv { "csv" } else { "json" };
+        let filter_name = if as_csv { "CSV Table" } else { "JSON Report" };
+        if let Some(out_file) = rfd::FileDialog::new()
+            .set_title("Export Compound Wet-Bulb & WBGT Heat-Stress Audit")
+            .add_filter(filter_name, &[ext])
+            .set_file_name(format!(
+                "terratwin_heat_audit_{}_{:.0}.{ext}",
+                self.sim_cfg.scenario.code(),
+                report.target_year
+            ))
+            .save_file()
+        {
+            let content = if as_csv {
+                Ok(report.to_csv())
+            } else {
+                report.to_json_pretty()
+            };
+            match content.and_then(|body| Ok(std::fs::write(&out_file, body)?)) {
+                Ok(()) => {
+                    self.export_status_msg = format!(
+                        "Heat audit {} ({}) -> {}",
+                        ext.to_ascii_uppercase(),
+                        report.scenario,
+                        out_file.display()
+                    );
+                }
+                Err(e) => {
+                    self.export_status_msg = format!("Heat audit export failed: {e}");
+                }
+            }
+        }
+    }
+
     fn apply_palette_command(&mut self, cmd: &PaletteAction) {
         let schema = self.workers.coordinator.schema().clone();
         match cmd {
@@ -1073,6 +1111,12 @@ impl TerraTwinGuiApp {
             }
             PaletteAction::ExportTippingAuditJson => {
                 self.export_tipping_audit_file(false);
+            }
+            PaletteAction::ExportHeatAuditCsv => {
+                self.export_heat_audit_file(true);
+            }
+            PaletteAction::ExportHeatAuditJson => {
+                self.export_heat_audit_file(false);
             }
             PaletteAction::ExportVisibleZarr => {
                 let (plat, plon) = self.pinned_coord;
@@ -1289,6 +1333,18 @@ impl TerraTwinGuiApp {
             },
             PaletteEntry {
                 category: "Export",
+                title: "Export Compound Wet-Bulb & WBGT Heat Audit CSV".into(),
+                subtitle: format!("Save 10-hotspot Stull wet-bulb, WBGT & FWI hazard table for {} ({:.0})", self.sim_cfg.scenario.code(), self.ssp_compare_year),
+                action: PaletteAction::ExportHeatAuditCsv,
+            },
+            PaletteEntry {
+                category: "Export",
+                title: "Export Compound Wet-Bulb & WBGT Heat Audit JSON".into(),
+                subtitle: format!("Save structured heat-stress & wet-bulb JSON report for {} ({:.0})", self.sim_cfg.scenario.code(), self.ssp_compare_year),
+                action: PaletteAction::ExportHeatAuditJson,
+            },
+            PaletteEntry {
+                category: "Export",
                 title: "Export Active Layer Zarr v3 Subset Store...".into(),
                 subtitle: "Write Zarr v3 compressed directory store around pinned coordinate".into(),
                 action: PaletteAction::ExportVisibleZarr,
@@ -1353,7 +1409,13 @@ impl TerraTwinGuiApp {
             return;
         }
         let mut keep_open = true;
-        let enter_pressed = ctx.input(|i| i.key_pressed(egui::Key::Enter));
+        let (up_pressed, down_pressed, enter_pressed) = ctx.input(|i| {
+            (
+                i.key_pressed(egui::Key::ArrowUp),
+                i.key_pressed(egui::Key::ArrowDown),
+                i.key_pressed(egui::Key::Enter),
+            )
+        });
         let entries = self.build_palette_entries();
         let q = self.command_palette_query.trim();
         let mut scored: Vec<(i32, usize)> = entries
@@ -1365,6 +1427,23 @@ impl TerraTwinGuiApp {
             })
             .collect();
         scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+        let visible_count = scored.len().min(16);
+        if visible_count == 0 {
+            self.command_palette_cursor = 0;
+        } else {
+            if self.command_palette_cursor >= visible_count {
+                self.command_palette_cursor = 0;
+            }
+            if up_pressed {
+                self.command_palette_cursor = self
+                    .command_palette_cursor
+                    .checked_sub(1)
+                    .unwrap_or(visible_count - 1);
+            } else if down_pressed {
+                self.command_palette_cursor = (self.command_palette_cursor + 1) % visible_count;
+            }
+        }
 
         let mut activated: Option<PaletteAction> = None;
         egui::Window::new("Quick-Jump Climate & SSP Palette (Ctrl+K)")
@@ -1384,30 +1463,45 @@ impl TerraTwinGuiApp {
                     );
                     if self.command_palette_just_opened {
                         resp.request_focus();
+                        self.command_palette_cursor = 0;
                         self.command_palette_just_opened = false;
+                    }
+                    if resp.changed() {
+                        self.command_palette_cursor = 0;
                     }
                     if ui.small_button("Clear").clicked() {
                         self.command_palette_query.clear();
+                        self.command_palette_cursor = 0;
                         resp.request_focus();
                     }
                 });
+                ui.small(
+                    egui::RichText::new("Up/Down: navigate • Enter: run • Esc: close")
+                        .color(Color32::from_rgb(148, 163, 184)),
+                );
                 ui.separator();
 
-                let first_match = scored.first().map(|&(_, idx)| entries[idx].action.clone());
+                let selected_match = scored
+                    .get(self.command_palette_cursor)
+                    .map(|&(_, idx)| entries[idx].action.clone());
                 egui::ScrollArea::vertical()
                     .max_height(360.0)
                     .show(ui, |ui| {
                         if scored.is_empty() {
                             ui.small("No matching SSP pathways, layers, tipping points, or exports.");
                         } else {
-                            for &(_, idx) in scored.iter().take(16) {
+                            for (row_idx, &(_, idx)) in scored.iter().take(16).enumerate() {
                                 let entry = &entries[idx];
+                                let is_sel = row_idx == self.command_palette_cursor;
                                 let resp = ui
                                     .selectable_label(
-                                        false,
+                                        is_sel,
                                         format!("[{}] {}", entry.category, entry.title),
                                     )
                                     .on_hover_text(&entry.subtitle);
+                                if resp.hovered() {
+                                    self.command_palette_cursor = row_idx;
+                                }
                                 ui.small(
                                     egui::RichText::new(&entry.subtitle)
                                         .color(Color32::from_rgb(148, 163, 184)),
@@ -1421,7 +1515,7 @@ impl TerraTwinGuiApp {
                     });
 
                 if activated.is_none() && enter_pressed {
-                    activated = first_match;
+                    activated = selected_match;
                 }
             });
 
@@ -1925,6 +2019,7 @@ impl TerraTwinGuiApp {
                         });
                     let mut export_ssp_fmt: Option<bool> = None;
                     let mut export_tipping_fmt: Option<bool> = None;
+                    let mut export_heat_fmt: Option<bool> = None;
                     ui.horizontal(|ui| {
                         if ui.small_button("Export SSP JSON...").clicked() {
                             export_ssp_fmt = Some(false);
@@ -1989,6 +2084,51 @@ impl TerraTwinGuiApp {
                         }
                     });
 
+                    ui.separator();
+                    let pin_heat = assess_location_heat_hazard(
+                        "PinnedCoord",
+                        plat,
+                        plon,
+                        self.sim_cfg.scenario,
+                        self.ssp_compare_year,
+                        65.0,
+                        800.0,
+                        2.5,
+                    );
+                    let heat_col = match pin_heat.tier {
+                        HeatHazardTier::Nominal => Color32::from_rgb(52, 211, 153),
+                        HeatHazardTier::Caution => Color32::from_rgb(163, 230, 53),
+                        HeatHazardTier::ExtremeCaution => Color32::from_rgb(251, 191, 36),
+                        HeatHazardTier::Danger => Color32::from_rgb(251, 146, 60),
+                        HeatHazardTier::SevereWetBulb | HeatHazardTier::LethalWetBulb => {
+                            Color32::from_rgb(248, 113, 113)
+                        }
+                    };
+                    ui.strong(format!(
+                        "Pinned Heat-Stress & Wet-Bulb ({:.0}, {})",
+                        self.ssp_compare_year,
+                        self.sim_cfg.scenario.code()
+                    ));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.small(format!(
+                            "T_air {:.1}°C | Stull T_w {:.1}°C | WBGT {:.1}°C | VPD {:.2} kPa | FWI {:.1}",
+                            pin_heat.projected_t2m_c,
+                            pin_heat.stull_wet_bulb_c,
+                            pin_heat.outdoor_wbgt_c,
+                            pin_heat.vpd_kpa,
+                            pin_heat.fire_weather_index
+                        ));
+                        ui.small(egui::RichText::new(pin_heat.tier.as_str()).color(heat_col).strong());
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.small_button("Export Heat JSON...").clicked() {
+                            export_heat_fmt = Some(false);
+                        }
+                        if ui.small_button("Export Heat CSV...").clicked() {
+                            export_heat_fmt = Some(true);
+                        }
+                    });
+
                     if self.transect_points.len() == 2 {
                         ui.separator();
                         let (a_la, a_lon) = self.transect_points[0];
@@ -2035,6 +2175,9 @@ impl TerraTwinGuiApp {
                     }
                     if let Some(as_csv) = export_tipping_fmt {
                         self.export_tipping_audit_file(as_csv);
+                    }
+                    if let Some(as_csv) = export_heat_fmt {
+                        self.export_heat_audit_file(as_csv);
                     }
                     ui.horizontal_wrapped(|ui| {
                         if ui.button("Export Zarr v3 Store...").clicked() {
@@ -4271,6 +4414,8 @@ enum PaletteAction {
     ExportSspDeltaJson,
     ExportTippingAuditCsv,
     ExportTippingAuditJson,
+    ExportHeatAuditCsv,
+    ExportHeatAuditJson,
     ExportVisibleZarr,
 }
 
@@ -4992,6 +5137,47 @@ mod tests {
         app.apply_palette_command(&best.action);
         assert!((app.pinned_coord.0 - 72.0).abs() < 1e-6);
         assert!(app.layer_states["permafrost_thermokarst_subsidence"].visible);
+
+        // ArrowDown and ArrowUp must move command_palette_cursor across visible matches
+        app.command_palette_query.clear();
+        app.command_palette_cursor = 0;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 800.0),
+                )),
+                events: vec![egui::Event::Key {
+                    key: egui::Key::ArrowDown,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |c| app.ui_step(c),
+        );
+        assert_eq!(app.command_palette_cursor, 1, "ArrowDown must advance palette cursor");
+
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 800.0),
+                )),
+                events: vec![egui::Event::Key {
+                    key: egui::Key::ArrowUp,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |c| app.ui_step(c),
+        );
+        assert_eq!(app.command_palette_cursor, 0, "ArrowUp must decrement palette cursor");
 
         // Escape dismisses palette
         let _ = ctx.run(

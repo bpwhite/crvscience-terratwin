@@ -5214,6 +5214,243 @@ impl TippingAuditReport {
     }
 }
 
+/// Occupational & physiological wet-bulb / WBGT heat-stress severity classification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum HeatHazardTier {
+    Nominal,
+    Caution,
+    ExtremeCaution,
+    Danger,
+    SevereWetBulb,
+    LethalWetBulb,
+}
+
+impl HeatHazardTier {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            HeatHazardTier::Nominal => "Nominal",
+            HeatHazardTier::Caution => "Caution",
+            HeatHazardTier::ExtremeCaution => "ExtremeCaution",
+            HeatHazardTier::Danger => "Danger",
+            HeatHazardTier::SevereWetBulb => "SevereWetBulb(>31C)",
+            HeatHazardTier::LethalWetBulb => "LethalWetBulb(>=35C)",
+        }
+    }
+}
+
+/// Compound warm-season heat-stress, wet-bulb, outdoor WBGT, VPD, and FWI readout for one coordinate.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct StationHeatHazard {
+    pub station_name: String,
+    pub lat_deg: f64,
+    pub lon_deg: f64,
+    pub elevation_m: f64,
+    pub baseline_t2m_c: f64,
+    pub projected_t2m_c: f64,
+    pub delta_t_c: f64,
+    pub relative_humidity_pct: f64,
+    pub stull_wet_bulb_c: f64,
+    pub outdoor_wbgt_c: f64,
+    pub vpd_kpa: f64,
+    pub fire_weather_index: f64,
+    pub tier: HeatHazardTier,
+}
+
+/// Global / regional compound heat-stress and wet-bulb hazard audit report for a target SSP & year.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct HeatHazardAuditReport {
+    pub scenario: String,
+    pub target_year: f64,
+    pub co2_ppm: f64,
+    pub global_gmst_anomaly_c: f64,
+    pub severe_or_lethal_count: usize,
+    pub stations: Vec<StationHeatHazard>,
+}
+
+/// Evaluates compound peak warm-season heat stress (`T_air`, Stull `T_w`, Outdoor WBGT,
+/// Vapor Pressure Deficit `VPD`, and Van Wagner `FWI`) at `(lat_deg, lon_deg)` under `scenario` and `target_year`.
+pub fn assess_location_heat_hazard(
+    station_name: &str,
+    lat_deg: f64,
+    lon_deg: f64,
+    scenario: SspScenario,
+    target_year: f64,
+    baseline_rh_pct: f64,
+    shortwave_wm2: f64,
+    wind_ms: f64,
+) -> StationHeatHazard {
+    let yr = if target_year.is_finite() {
+        target_year.clamp(1950.0, 2100.0)
+    } else {
+        2100.0
+    };
+    let (lat, lon) = normalize_spherical_latlon(lat_deg, lon_deg);
+    let elev_m = synthetic_planetary_elevation_m(lat, lon);
+    let is_land = elev_m > 0.0;
+    let peak_doy = if lat >= 0.0 { 200.0 } else { 20.0 };
+
+    let co2 = scenario.co2_ppm_at_year(yr);
+    let gmst = transient_global_warming_c(co2);
+    let land_amp = if is_land { 1.28 } else { 0.88 };
+    let delta_t = gmst * polar_amplification_factor(lat) * land_amp;
+
+    let base_warm_t = preindustrial_baseline_t2m_c(lat, elev_m.max(0.0))
+        + seasonal_surface_swing_c(lat, !is_land, peak_doy)
+        + if lat.abs() < 35.0 && is_land { 4.5 } else { 0.0 };
+    let proj_t = base_warm_t + delta_t;
+
+    let rh = baseline_rh_pct.clamp(10.0, 98.0);
+    let sw = shortwave_wm2.clamp(50.0, 1200.0);
+    let wind = wind_ms.clamp(0.3, 25.0);
+
+    let wet_bulb = stull_wet_bulb_celsius(proj_t, rh);
+    let wbgt = compute_outdoor_wbgt(proj_t, rh, sw, wind);
+    let es_hpa = bolton_saturation_vapor_pressure_hpa(proj_t);
+    let vpd_kpa = (0.1 * es_hpa * (1.0 - rh / 100.0)).max(0.0);
+    let fwi = canadian_fire_weather_index(proj_t, rh, wind, 0.0);
+
+    let tier = if wet_bulb >= 35.0 {
+        HeatHazardTier::LethalWetBulb
+    } else if wet_bulb >= 31.0 {
+        HeatHazardTier::SevereWetBulb
+    } else if wbgt >= 30.0 {
+        HeatHazardTier::Danger
+    } else if wbgt >= 26.0 {
+        HeatHazardTier::ExtremeCaution
+    } else if wbgt >= 22.0 {
+        HeatHazardTier::Caution
+    } else {
+        HeatHazardTier::Nominal
+    };
+
+    StationHeatHazard {
+        station_name: station_name.to_string(),
+        lat_deg: lat,
+        lon_deg: lon,
+        elevation_m: elev_m.max(0.0),
+        baseline_t2m_c: base_warm_t,
+        projected_t2m_c: proj_t,
+        delta_t_c: delta_t,
+        relative_humidity_pct: rh,
+        stull_wet_bulb_c: wet_bulb,
+        outdoor_wbgt_c: wbgt,
+        vpd_kpa,
+        fire_weather_index: fwi,
+        tier,
+    }
+}
+
+/// Evaluates compound heat stress and wet-bulb limits across 10 canonical global urban & climatic hotspots.
+pub fn assess_global_heat_hazards(scenario: SspScenario, target_year: f64) -> HeatHazardAuditReport {
+    let yr = if target_year.is_finite() {
+        target_year.clamp(1950.0, 2100.0)
+    } else {
+        2100.0
+    };
+    let co2 = scenario.co2_ppm_at_year(yr);
+    let gmst = transient_global_warming_c(co2);
+
+    let hotspots: [(&str, f64, f64, f64, f64, f64); 10] = [
+        ("Jacobabad (Indus Basin)", 28.28, 68.44, 62.0, 820.0, 2.2),
+        ("Persian Gulf / Dubai", 25.20, 55.27, 74.0, 840.0, 2.6),
+        ("New Delhi (Indo-Gangetic)", 28.61, 77.21, 58.0, 790.0, 2.4),
+        ("Cairo (Lower Nile)", 30.04, 31.24, 48.0, 850.0, 3.0),
+        ("Phoenix (Sonoran)", 33.45, -112.07, 22.0, 910.0, 3.1),
+        ("Manaus (Central Amazon)", -3.12, -60.02, 78.0, 740.0, 1.8),
+        ("Singapore (Equatorial)", 1.35, 103.82, 82.0, 730.0, 2.3),
+        ("Tokyo (Kanto Plain)", 35.68, 139.69, 68.0, 760.0, 2.8),
+        ("Paris (Western Europe)", 48.86, 2.35, 52.0, 680.0, 3.2),
+        ("Darwin (Top End Australia)", -12.46, 130.84, 72.0, 810.0, 2.9),
+    ];
+
+    let mut stations = Vec::with_capacity(hotspots.len());
+    let mut severe_or_lethal_count = 0usize;
+    for &(name, lat, lon, rh, sw, wind) in &hotspots {
+        let st = assess_location_heat_hazard(name, lat, lon, scenario, yr, rh, sw, wind);
+        if matches!(
+            st.tier,
+            HeatHazardTier::SevereWetBulb | HeatHazardTier::LethalWetBulb | HeatHazardTier::Danger
+        ) {
+            severe_or_lethal_count += 1;
+        }
+        stations.push(st);
+    }
+
+    HeatHazardAuditReport {
+        scenario: scenario.code().to_string(),
+        target_year: yr,
+        co2_ppm: co2,
+        global_gmst_anomaly_c: gmst,
+        severe_or_lethal_count,
+        stations,
+    }
+}
+
+/// Evaluates global compound heat-stress & wet-bulb hazard audits across all 5 IPCC SSP pathways.
+pub fn compare_all_ssp_heat_audits(target_year: f64) -> Vec<HeatHazardAuditReport> {
+    SspScenario::ALL
+        .iter()
+        .map(|&ssp| assess_global_heat_hazards(ssp, target_year))
+        .collect()
+}
+
+impl HeatHazardAuditReport {
+    pub fn to_json_pretty(&self) -> Result<String> {
+        Ok(serde_json::to_string_pretty(self)?)
+    }
+
+    pub fn to_csv(&self) -> String {
+        let mut out = String::from(
+            "scenario,target_year,station_name,lat_deg,lon_deg,elevation_m,baseline_t2m_c,projected_t2m_c,delta_t_c,rh_pct,stull_wet_bulb_c,outdoor_wbgt_c,vpd_kpa,fwi,tier\n",
+        );
+        for s in &self.stations {
+            out.push_str(&format!(
+                "{},{:.1},\"{}\",{:.2},{:.2},{:.0},{:.2},{:.2},{:+.2},{:.1},{:.2},{:.2},{:.2},{:.2},{}\n",
+                self.scenario,
+                self.target_year,
+                s.station_name,
+                s.lat_deg,
+                s.lon_deg,
+                s.elevation_m,
+                s.baseline_t2m_c,
+                s.projected_t2m_c,
+                s.delta_t_c,
+                s.relative_humidity_pct,
+                s.stull_wet_bulb_c,
+                s.outdoor_wbgt_c,
+                s.vpd_kpa,
+                s.fire_weather_index,
+                s.tier.as_str(),
+            ));
+        }
+        out
+    }
+
+    pub fn format_table(&self) -> String {
+        let mut out = format!(
+            "=== TerraTwin Compound Wet-Bulb & WBGT Heat-Stress Audit ({}, Year {:.1}, GMST={:+.2}°C) ===\n",
+            self.scenario, self.target_year, self.global_gmst_anomaly_c
+        );
+        out.push_str(&format!(
+            "{:<28} {:>7} {:>7} {:>7} {:>6} {:>6} {:>20}\n",
+            "Station", "T_air", "T_w", "WBGT", "VPD", "FWI", "Risk Tier"
+        ));
+        for s in &self.stations {
+            out.push_str(&format!(
+                "{:<28} {:>6.1}C {:>6.1}C {:>6.1}C {:>5.2}k {:>6.1} {:>20}\n",
+                s.station_name,
+                s.projected_t2m_c,
+                s.stull_wet_bulb_c,
+                s.outdoor_wbgt_c,
+                s.vpd_kpa,
+                s.fire_weather_index,
+                s.tier.as_str(),
+            ));
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5286,5 +5523,27 @@ mod tests {
         let parsed: TippingAuditReport =
             serde_json::from_str(&json).expect("deserialize tipping audit");
         assert_eq!(parsed.elements.len(), 7);
+    }
+
+    #[test]
+    fn heat_hazard_audit_increases_with_ssp_and_respects_wet_bulb_bounds() {
+        let low = assess_global_heat_hazards(SspScenario::Ssp1_26, 2100.0);
+        let high = assess_global_heat_hazards(SspScenario::Ssp5_85, 2100.0);
+        assert_eq!(low.stations.len(), 10);
+        assert_eq!(high.stations.len(), 10);
+        for (s_lo, s_hi) in low.stations.iter().zip(high.stations.iter()) {
+            assert!(s_hi.projected_t2m_c > s_lo.projected_t2m_c);
+            assert!(s_hi.stull_wet_bulb_c > s_lo.stull_wet_bulb_c);
+            assert!(s_hi.stull_wet_bulb_c <= s_hi.projected_t2m_c + 0.5);
+            assert!(s_hi.vpd_kpa >= 0.0 && s_hi.fire_weather_index >= 0.0);
+        }
+        let all = compare_all_ssp_heat_audits(2100.0);
+        assert_eq!(all.len(), 5);
+        let csv = high.to_csv();
+        assert_eq!(csv.lines().count(), 11);
+        let json = high.to_json_pretty().expect("serialize heat hazard audit");
+        let parsed: HeatHazardAuditReport =
+            serde_json::from_str(&json).expect("deserialize heat hazard audit");
+        assert_eq!(parsed.stations.len(), 10);
     }
 }
