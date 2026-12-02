@@ -28,9 +28,10 @@ use std::time::Duration;
 use terratwin_climate_hub::{
     db::{ClimateDatabase, RetentionPolicy, ZarrCompressionCodec},
     physics::{
-        assess_global_heat_hazards, assess_location_heat_hazard, assess_tipping_points,
-        compare_all_ssp_heat_audits, compare_all_ssp_tipping_audits, compare_ssp_pathways,
-        SimulationConfig,
+        assess_global_heat_hazards, assess_global_ocean_acidification, assess_location_heat_hazard,
+        assess_ocean_site_stress, assess_tipping_points, compare_all_ssp_heat_audits,
+        compare_all_ssp_ocean_audits, compare_all_ssp_tipping_audits, compare_ssp_pathways,
+        MarineEcosystemStressTier, OceanAcidificationAuditReport, SimulationConfig,
     },
     schema::{HubSchema, SspScenario},
     worker::{run_single_headless_cycle, BackgroundCoordinator},
@@ -208,6 +209,34 @@ enum Commands {
         #[arg(long, default_value_t = 65.0)]
         rh: f64,
         /// Audit all 5 IPCC SSP pathways (`SSP1-1.9` through `SSP5-8.5`) for global hotspots
+        #[arg(long, default_value_t = false)]
+        all_ssp: bool,
+        /// Output format (`table`, `json`, or `csv`)
+        #[arg(long, default_value = "table")]
+        format: String,
+        /// Optional output file path (writes stdout when omitted)
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
+
+    /// Audit coupled ocean acidification (pH_T, Omega_arag), Hobday MHW category & calcification stress
+    OceanAudit {
+        /// Target horizon year (1950.0 .. 2100.0)
+        #[arg(long, default_value_t = 2050.0)]
+        year: f64,
+        /// Optional custom latitude (-90 .. 90) paired with --lon
+        #[arg(long)]
+        lat: Option<f64>,
+        /// Optional custom longitude (-180 .. 180) paired with --lat
+        #[arg(long)]
+        lon: Option<f64>,
+        /// Ocean depth in meters (0.0 .. 6000.0) for Millero pressure-adjusted aragonite saturation
+        #[arg(long, default_value_t = 0.0)]
+        depth_m: f64,
+        /// Practical salinity (PSU) for custom --lat/--lon coordinate audit
+        #[arg(long, default_value_t = 35.0)]
+        salinity: f64,
+        /// Audit all 5 IPCC SSP pathways (`SSP1-1.9` through `SSP5-8.5`) across 10 benchmark ecosystems
         #[arg(long, default_value_t = false)]
         all_ssp: bool,
         /// Output format (`table`, `json`, or `csv`)
@@ -556,6 +585,94 @@ fn main() -> Result<()> {
                 std::fs::write(out_path, &rendered)?;
                 info!(
                     "Wrote compound heat-stress & wet-bulb audit ({}) to {}",
+                    format,
+                    out_path.display()
+                );
+            } else {
+                println!("{rendered}");
+            }
+            Ok(())
+        }
+
+        Some(Commands::OceanAudit {
+            year,
+            lat,
+            lon,
+            depth_m,
+            salinity,
+            all_ssp,
+            format,
+            output,
+        }) => {
+            let fmt = format.trim().to_ascii_lowercase();
+            let rendered = if let (Some(la), Some(lo)) = (lat, lon) {
+                let st = assess_ocean_site_stress(
+                    "CustomMarineSite",
+                    la,
+                    lo,
+                    depth_m,
+                    salinity,
+                    ssp,
+                    year,
+                );
+                let co2 = ssp.co2_ppm_at_year(year);
+                let rep = OceanAcidificationAuditReport {
+                    scenario: ssp.code().to_string(),
+                    target_year: year.clamp(1950.0, 2100.0),
+                    co2_ppm: co2,
+                    global_gmst_anomaly_c:
+                        terratwin_climate_hub::physics::transient_global_warming_c(co2),
+                    undersaturated_site_count: usize::from(st.aragonite_undersaturated),
+                    severe_or_critical_count: usize::from(matches!(
+                        st.stress_tier,
+                        MarineEcosystemStressTier::Severe | MarineEcosystemStressTier::Critical
+                    )),
+                    sites: vec![st],
+                };
+                match fmt.as_str() {
+                    "json" => rep.to_json_pretty()?,
+                    "csv" => rep.to_csv(),
+                    _ => rep.format_table(),
+                }
+            } else if all_ssp {
+                let reports = compare_all_ssp_ocean_audits(year, depth_m);
+                match fmt.as_str() {
+                    "json" => serde_json::to_string_pretty(&reports)?,
+                    "csv" => {
+                        let mut csv = String::from(
+                            "scenario,target_year,site_name,lat_deg,lon_deg,depth_m,salinity_psu,baseline_sst_c,projected_sst_c,sst_anomaly_c,baseline_ph_total,projected_ph_total,delta_ph,baseline_omega_arag,projected_omega_arag,calcification_index_pct,aragonite_undersaturated,mhw_category,stress_tier\n",
+                        );
+                        for rep in &reports {
+                            let part = rep.to_csv();
+                            if let Some((_, body)) = part.split_once('\n') {
+                                csv.push_str(body);
+                            }
+                        }
+                        csv
+                    }
+                    _ => reports
+                        .iter()
+                        .map(|r| r.format_table())
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                }
+            } else {
+                let rep = assess_global_ocean_acidification(ssp, year, depth_m);
+                match fmt.as_str() {
+                    "json" => rep.to_json_pretty()?,
+                    "csv" => rep.to_csv(),
+                    _ => rep.format_table(),
+                }
+            };
+            if let Some(ref out_path) = output {
+                if let Some(parent) = out_path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                }
+                std::fs::write(out_path, &rendered)?;
+                info!(
+                    "Wrote ocean acidification & MHW stress audit ({}) to {}",
                     format,
                     out_path.display()
                 );

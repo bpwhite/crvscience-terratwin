@@ -40,9 +40,10 @@ use crate::interp::{
     PressureExtrema,
 };
 use crate::physics::{
-    assess_global_heat_hazards, assess_location_heat_hazard, assess_tipping_points,
-    compare_ssp_pathways, compute_land_cryosphere_profile_from_grids_at_doy,
-    compute_ocean_ctd_profile_from_grids, compute_vertical_sounding_from_grids,
+    assess_global_heat_hazards, assess_global_ocean_acidification, assess_location_heat_hazard,
+    assess_ocean_site_stress, assess_tipping_points, compare_ssp_pathways,
+    compute_land_cryosphere_profile_from_grids_at_doy, compute_ocean_ctd_profile_from_grids,
+    compute_vertical_sounding_from_grids, MarineEcosystemStressTier,
     elevation_slope_m_per_deg, regional_cmip6_delta_t_c, snapshot_regional_delta_t_c,
     synthetic_planetary_elevation_m, ClimateRegion, HeatHazardTier, LandCryosphereProfile,
     SimulationConfig, TippingStatus,
@@ -1039,6 +1040,45 @@ impl TerraTwinGuiApp {
         }
     }
 
+    fn export_ocean_audit_file(&mut self, as_csv: bool) {
+        let report = assess_global_ocean_acidification(
+            self.sim_cfg.scenario,
+            self.ssp_compare_year,
+            self.sim_cfg.ocean_depth_m,
+        );
+        let ext = if as_csv { "csv" } else { "json" };
+        let filter_name = if as_csv { "CSV Table" } else { "JSON Report" };
+        if let Some(out_file) = rfd::FileDialog::new()
+            .set_title("Export Ocean Acidification & MHW Stress Audit")
+            .add_filter(filter_name, &[ext])
+            .set_file_name(format!(
+                "terratwin_ocean_audit_{}_{:.0}.{ext}",
+                self.sim_cfg.scenario.code(),
+                report.target_year
+            ))
+            .save_file()
+        {
+            let content = if as_csv {
+                Ok(report.to_csv())
+            } else {
+                report.to_json_pretty()
+            };
+            match content.and_then(|body| Ok(std::fs::write(&out_file, body)?)) {
+                Ok(()) => {
+                    self.export_status_msg = format!(
+                        "Ocean audit {} ({}) -> {}",
+                        ext.to_ascii_uppercase(),
+                        report.scenario,
+                        out_file.display()
+                    );
+                }
+                Err(e) => {
+                    self.export_status_msg = format!("Ocean audit export failed: {e}");
+                }
+            }
+        }
+    }
+
     fn apply_palette_command(&mut self, cmd: &PaletteAction) {
         let schema = self.workers.coordinator.schema().clone();
         match cmd {
@@ -1117,6 +1157,12 @@ impl TerraTwinGuiApp {
             }
             PaletteAction::ExportHeatAuditJson => {
                 self.export_heat_audit_file(false);
+            }
+            PaletteAction::ExportOceanAuditCsv => {
+                self.export_ocean_audit_file(true);
+            }
+            PaletteAction::ExportOceanAuditJson => {
+                self.export_ocean_audit_file(false);
             }
             PaletteAction::ExportVisibleZarr => {
                 let (plat, plon) = self.pinned_coord;
@@ -1342,6 +1388,18 @@ impl TerraTwinGuiApp {
                 title: "Export Compound Wet-Bulb & WBGT Heat Audit JSON".into(),
                 subtitle: format!("Save structured heat-stress & wet-bulb JSON report for {} ({:.0})", self.sim_cfg.scenario.code(), self.ssp_compare_year),
                 action: PaletteAction::ExportHeatAuditJson,
+            },
+            PaletteEntry {
+                category: "Export",
+                title: "Export Ocean Acidification & MHW Stress Audit CSV".into(),
+                subtitle: format!("Save 10-ecosystem pH_T, Omega_arag & Hobday MHW table for {} ({:.0}, {:.0}m)", self.sim_cfg.scenario.code(), self.ssp_compare_year, self.sim_cfg.ocean_depth_m),
+                action: PaletteAction::ExportOceanAuditCsv,
+            },
+            PaletteEntry {
+                category: "Export",
+                title: "Export Ocean Acidification & MHW Stress Audit JSON".into(),
+                subtitle: format!("Save structured ocean acidification & calcification JSON report for {} ({:.0})", self.sim_cfg.scenario.code(), self.ssp_compare_year),
+                action: PaletteAction::ExportOceanAuditJson,
             },
             PaletteEntry {
                 category: "Export",
@@ -2020,6 +2078,7 @@ impl TerraTwinGuiApp {
                     let mut export_ssp_fmt: Option<bool> = None;
                     let mut export_tipping_fmt: Option<bool> = None;
                     let mut export_heat_fmt: Option<bool> = None;
+                    let mut export_ocean_fmt: Option<bool> = None;
                     ui.horizontal(|ui| {
                         if ui.small_button("Export SSP JSON...").clicked() {
                             export_ssp_fmt = Some(false);
@@ -2129,6 +2188,53 @@ impl TerraTwinGuiApp {
                         }
                     });
 
+                    ui.separator();
+                    let pin_ocean = assess_ocean_site_stress(
+                        "PinnedCoord",
+                        plat,
+                        plon,
+                        self.sim_cfg.ocean_depth_m,
+                        35.0,
+                        self.sim_cfg.scenario,
+                        self.ssp_compare_year,
+                    );
+                    let ocean_col = match pin_ocean.stress_tier {
+                        MarineEcosystemStressTier::Low => Color32::from_rgb(52, 211, 153),
+                        MarineEcosystemStressTier::Moderate => Color32::from_rgb(163, 230, 53),
+                        MarineEcosystemStressTier::High => Color32::from_rgb(251, 191, 36),
+                        MarineEcosystemStressTier::Severe => Color32::from_rgb(251, 146, 60),
+                        MarineEcosystemStressTier::Critical => Color32::from_rgb(248, 113, 113),
+                    };
+                    ui.strong(format!(
+                        "Pinned Ocean Acidification & MHW ({:.0}, {:.0}m)",
+                        self.ssp_compare_year, self.sim_cfg.ocean_depth_m
+                    ));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.small(format!(
+                            "SST {:.1}°C ({:+.2}) | pH {:.3} ({:+.3}) | Ω_arag {:.2} | Calc {:.0}% | {}",
+                            pin_ocean.projected_sst_c,
+                            pin_ocean.sst_anomaly_c,
+                            pin_ocean.projected_ph_total,
+                            pin_ocean.delta_ph,
+                            pin_ocean.projected_omega_arag,
+                            pin_ocean.calcification_index_pct,
+                            pin_ocean.mhw_category.as_str()
+                        ));
+                        ui.small(
+                            egui::RichText::new(pin_ocean.stress_tier.as_str())
+                                .color(ocean_col)
+                                .strong(),
+                        );
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.small_button("Export Ocean JSON...").clicked() {
+                            export_ocean_fmt = Some(false);
+                        }
+                        if ui.small_button("Export Ocean CSV...").clicked() {
+                            export_ocean_fmt = Some(true);
+                        }
+                    });
+
                     if self.transect_points.len() == 2 {
                         ui.separator();
                         let (a_la, a_lon) = self.transect_points[0];
@@ -2178,6 +2284,9 @@ impl TerraTwinGuiApp {
                     }
                     if let Some(as_csv) = export_heat_fmt {
                         self.export_heat_audit_file(as_csv);
+                    }
+                    if let Some(as_csv) = export_ocean_fmt {
+                        self.export_ocean_audit_file(as_csv);
                     }
                     ui.horizontal_wrapped(|ui| {
                         if ui.button("Export Zarr v3 Store...").clicked() {
@@ -4416,6 +4525,8 @@ enum PaletteAction {
     ExportTippingAuditJson,
     ExportHeatAuditCsv,
     ExportHeatAuditJson,
+    ExportOceanAuditCsv,
+    ExportOceanAuditJson,
     ExportVisibleZarr,
 }
 

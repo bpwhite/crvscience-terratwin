@@ -5451,6 +5451,314 @@ impl HeatHazardAuditReport {
     }
 }
 
+/// Hobday et al. (2018) Marine Heatwave (MHW) intensity category relative to local 90th-percentile
+/// climatological SST anomaly (`1x..4x` threshold multiples).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum MarineHeatwaveCategory {
+    None,
+    ModerateI,
+    StrongII,
+    SevereIII,
+    ExtremeIV,
+}
+
+impl MarineHeatwaveCategory {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::ModerateI => "Cat I Moderate",
+            Self::StrongII => "Cat II Strong",
+            Self::SevereIII => "Cat III Severe",
+            Self::ExtremeIV => "Cat IV Extreme",
+        }
+    }
+}
+
+/// Compound marine ecosystem stress tier combining aragonite saturation (`Omega_arag`),
+/// seawater `pH_T` decline, and Hobday MHW thermal anomaly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum MarineEcosystemStressTier {
+    Low,
+    Moderate,
+    High,
+    Severe,
+    Critical,
+}
+
+impl MarineEcosystemStressTier {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "Low",
+            Self::Moderate => "Moderate",
+            Self::High => "High",
+            Self::Severe => "Severe",
+            Self::Critical => "Critical",
+        }
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct OceanSiteAudit {
+    pub site_name: String,
+    pub lat_deg: f64,
+    pub lon_deg: f64,
+    pub depth_m: f64,
+    pub salinity_psu: f64,
+    pub baseline_sst_c: f64,
+    pub projected_sst_c: f64,
+    pub sst_anomaly_c: f64,
+    pub baseline_ph_total: f64,
+    pub projected_ph_total: f64,
+    pub delta_ph: f64,
+    pub baseline_omega_arag: f64,
+    pub projected_omega_arag: f64,
+    /// Relative scleractinian calcification potential (`%` of 1950 baseline).
+    pub calcification_index_pct: f64,
+    pub aragonite_undersaturated: bool,
+    pub mhw_category: MarineHeatwaveCategory,
+    pub stress_tier: MarineEcosystemStressTier,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct OceanAcidificationAuditReport {
+    pub scenario: String,
+    pub target_year: f64,
+    pub co2_ppm: f64,
+    pub global_gmst_anomaly_c: f64,
+    pub undersaturated_site_count: usize,
+    pub severe_or_critical_count: usize,
+    pub sites: Vec<OceanSiteAudit>,
+}
+
+/// Evaluates coupled ocean acidification (Weiss/Lueker/Mucci/Millero carbonate solver),
+/// aragonite saturation (`Omega_arag`), Hobday (2018) MHW intensity, and coral calcification
+/// potential for a single marine coordinate and depth (`m`).
+pub fn assess_ocean_site_stress(
+    site_name: &str,
+    lat_deg: f64,
+    lon_deg: f64,
+    depth_m: f64,
+    salinity_psu: f64,
+    scenario: SspScenario,
+    target_year: f64,
+) -> OceanSiteAudit {
+    let yr = target_year.clamp(1950.0, 2100.0);
+    let lat = lat_deg.clamp(-89.5, 89.5);
+    let lon = ((lon_deg + 180.0).rem_euclid(360.0)) - 180.0;
+    let z = depth_m.clamp(0.0, 6000.0);
+    let sal = salinity_psu.clamp(28.0, 40.0);
+
+    let co2_base = scenario.co2_ppm_at_year(1950.0);
+    let co2_proj = scenario.co2_ppm_at_year(yr);
+    let gmst_base = transient_global_warming_c(co2_base);
+    let gmst_proj = transient_global_warming_c(co2_proj);
+    let d_gmst = (gmst_proj - gmst_base).max(0.0);
+
+    // Climatological surface SST profile + thermocline attenuation with depth
+    let abs_lat = lat.abs();
+    let surf_base_sst = (28.8 * (lat.to_radians().cos()).powf(1.45) - 1.4).clamp(-1.8, 30.0);
+    let depth_atten = (-z / 450.0).exp();
+    let base_sst = (1.5 + (surf_base_sst - 1.5) * depth_atten).clamp(-1.8, 30.5);
+
+    // Polar-amplified ocean warming factor attenuated smoothly with depth
+    let ocean_warm_amp = 0.72 + 0.38 * ((abs_lat / 90.0).powi(2));
+    let sst_anom = d_gmst * ocean_warm_amp * (0.25 + 0.75 * (-z / 700.0).exp());
+    let proj_sst = (base_sst + sst_anom).clamp(-1.8, 36.5);
+
+    let carb_base = solve_seawater_carbonate_chemistry(base_sst, sal, co2_base, z);
+    let carb_proj = solve_seawater_carbonate_chemistry(proj_sst, sal, co2_proj, z);
+    let delta_ph = carb_proj.ph_total - carb_base.ph_total;
+
+    // Linear calcification response above Omega_arag = 1.0 (Chan & Connolly 2013)
+    let base_calc = (carb_base.omega_aragonite - 1.0).max(0.15);
+    let proj_calc = (carb_proj.omega_aragonite - 1.0).max(0.0);
+    let calcification_index_pct = ((proj_calc / base_calc) * 100.0).clamp(0.0, 120.0);
+    let aragonite_undersaturated = carb_proj.omega_aragonite < 1.0;
+
+    // Hobday et al. (2018) MHW intensity multiples against local seasonal 90th-pct scale (~0.75..1.25 C)
+    let mhw_scale = 0.75 + 0.50 * (abs_lat / 90.0);
+    let mult = sst_anom / mhw_scale;
+    let mhw_category = if mult >= 4.0 {
+        MarineHeatwaveCategory::ExtremeIV
+    } else if mult >= 3.0 {
+        MarineHeatwaveCategory::SevereIII
+    } else if mult >= 2.0 {
+        MarineHeatwaveCategory::StrongII
+    } else if mult >= 1.0 {
+        MarineHeatwaveCategory::ModerateI
+    } else {
+        MarineHeatwaveCategory::None
+    };
+
+    let stress_tier = if aragonite_undersaturated
+        || matches!(mhw_category, MarineHeatwaveCategory::ExtremeIV)
+        || (carb_proj.omega_aragonite < 1.5 && sst_anom >= 2.5)
+    {
+        MarineEcosystemStressTier::Critical
+    } else if carb_proj.omega_aragonite < 2.0
+        || matches!(mhw_category, MarineHeatwaveCategory::SevereIII)
+        || delta_ph <= -0.22
+    {
+        MarineEcosystemStressTier::Severe
+    } else if carb_proj.omega_aragonite < 2.8
+        || matches!(mhw_category, MarineHeatwaveCategory::StrongII)
+        || delta_ph <= -0.14
+    {
+        MarineEcosystemStressTier::High
+    } else if carb_proj.omega_aragonite < 3.4
+        || matches!(mhw_category, MarineHeatwaveCategory::ModerateI)
+        || delta_ph <= -0.07
+    {
+        MarineEcosystemStressTier::Moderate
+    } else {
+        MarineEcosystemStressTier::Low
+    };
+
+    OceanSiteAudit {
+        site_name: site_name.to_string(),
+        lat_deg: lat,
+        lon_deg: lon,
+        depth_m: z,
+        salinity_psu: sal,
+        baseline_sst_c: base_sst,
+        projected_sst_c: proj_sst,
+        sst_anomaly_c: sst_anom,
+        baseline_ph_total: carb_base.ph_total,
+        projected_ph_total: carb_proj.ph_total,
+        delta_ph,
+        baseline_omega_arag: carb_base.omega_aragonite,
+        projected_omega_arag: carb_proj.omega_aragonite,
+        calcification_index_pct,
+        aragonite_undersaturated,
+        mhw_category,
+        stress_tier,
+    }
+}
+
+/// Evaluates 10 benchmark global coral-reef, upwelling, and polar marine ecosystems for
+/// coupled ocean acidification, aragonite saturation, and MHW stress.
+pub fn assess_global_ocean_acidification(
+    scenario: SspScenario,
+    target_year: f64,
+    depth_m: f64,
+) -> OceanAcidificationAuditReport {
+    let yr = target_year.clamp(1950.0, 2100.0);
+    let co2 = scenario.co2_ppm_at_year(yr);
+    let gmst = transient_global_warming_c(co2);
+    let benchmarks: [(&str, f64, f64, f64); 10] = [
+        ("Great Barrier Reef", -18.3, 147.7, 35.2),
+        ("Coral Triangle (Raja Ampat)", -0.5, 130.5, 34.4),
+        ("Caribbean Reefs (Belize)", 17.2, -87.5, 35.8),
+        ("Red Sea Northern Reefs", 27.5, 34.5, 39.2),
+        ("Hawaiian Archipelago", 21.3, -157.8, 35.0),
+        ("Eastern Tropical Pacific", -0.8, -91.0, 34.8),
+        ("California Current Upwelling", 36.8, -122.4, 33.6),
+        ("North Atlantic Subpolar Gyre", 58.0, -32.0, 34.9),
+        ("Arctic Beaufort Sea", 72.5, -142.0, 31.5),
+        ("Southern Ocean Ross Sea", -74.0, 175.0, 34.3),
+    ];
+
+    let mut sites = Vec::with_capacity(benchmarks.len());
+    let mut undersaturated_site_count = 0usize;
+    let mut severe_or_critical_count = 0usize;
+    for (name, lat, lon, sal) in benchmarks {
+        let st = assess_ocean_site_stress(name, lat, lon, depth_m, sal, scenario, yr);
+        if st.aragonite_undersaturated {
+            undersaturated_site_count += 1;
+        }
+        if matches!(
+            st.stress_tier,
+            MarineEcosystemStressTier::Severe | MarineEcosystemStressTier::Critical
+        ) {
+            severe_or_critical_count += 1;
+        }
+        sites.push(st);
+    }
+
+    OceanAcidificationAuditReport {
+        scenario: scenario.code().to_string(),
+        target_year: yr,
+        co2_ppm: co2,
+        global_gmst_anomaly_c: gmst,
+        undersaturated_site_count,
+        severe_or_critical_count,
+        sites,
+    }
+}
+
+/// Evaluates global ocean acidification & MHW stress across all 5 IPCC SSP pathways.
+pub fn compare_all_ssp_ocean_audits(
+    target_year: f64,
+    depth_m: f64,
+) -> Vec<OceanAcidificationAuditReport> {
+    SspScenario::ALL
+        .iter()
+        .map(|&ssp| assess_global_ocean_acidification(ssp, target_year, depth_m))
+        .collect()
+}
+
+impl OceanAcidificationAuditReport {
+    pub fn to_json_pretty(&self) -> Result<String> {
+        Ok(serde_json::to_string_pretty(self)?)
+    }
+
+    pub fn to_csv(&self) -> String {
+        let mut out = String::from(
+            "scenario,target_year,site_name,lat_deg,lon_deg,depth_m,salinity_psu,baseline_sst_c,projected_sst_c,sst_anomaly_c,baseline_ph_total,projected_ph_total,delta_ph,baseline_omega_arag,projected_omega_arag,calcification_index_pct,aragonite_undersaturated,mhw_category,stress_tier\n",
+        );
+        for s in &self.sites {
+            out.push_str(&format!(
+                "{},{:.1},\"{}\",{:.2},{:.2},{:.1},{:.2},{:.2},{:.2},{:+.2},{:.4},{:.4},{:+.4},{:.3},{:.3},{:.1},{},{},{}\n",
+                self.scenario,
+                self.target_year,
+                s.site_name,
+                s.lat_deg,
+                s.lon_deg,
+                s.depth_m,
+                s.salinity_psu,
+                s.baseline_sst_c,
+                s.projected_sst_c,
+                s.sst_anomaly_c,
+                s.baseline_ph_total,
+                s.projected_ph_total,
+                s.delta_ph,
+                s.baseline_omega_arag,
+                s.projected_omega_arag,
+                s.calcification_index_pct,
+                s.aragonite_undersaturated,
+                s.mhw_category.as_str(),
+                s.stress_tier.as_str(),
+            ));
+        }
+        out
+    }
+
+    pub fn format_table(&self) -> String {
+        let mut out = format!(
+            "=== TerraTwin Ocean Acidification & MHW Stress Audit ({}, Year {:.1}, CO2={:.0} ppm) ===\n",
+            self.scenario, self.target_year, self.co2_ppm
+        );
+        out.push_str(&format!(
+            "{:<30} {:>7} {:>7} {:>7} {:>7} {:>7} {:>16} {:>10}\n",
+            "Marine Ecosystem", "SST", "dSST", "pH_T", "Omega", "Calc%", "MHW Category", "Stress"
+        ));
+        for s in &self.sites {
+            out.push_str(&format!(
+                "{:<30} {:>6.1}C {:>+6.2}C {:>7.3} {:>7.2} {:>6.1}% {:>16} {:>10}\n",
+                s.site_name,
+                s.projected_sst_c,
+                s.sst_anomaly_c,
+                s.projected_ph_total,
+                s.projected_omega_arag,
+                s.calcification_index_pct,
+                s.mhw_category.as_str(),
+                s.stress_tier.as_str(),
+            ));
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5545,5 +5853,49 @@ mod tests {
         let parsed: HeatHazardAuditReport =
             serde_json::from_str(&json).expect("deserialize heat hazard audit");
         assert_eq!(parsed.stations.len(), 10);
+    }
+
+    #[test]
+    fn ocean_acidification_audit_monotonically_declines_with_ssp_and_depth() {
+        let low = assess_global_ocean_acidification(SspScenario::Ssp1_26, 2100.0, 0.0);
+        let high = assess_global_ocean_acidification(SspScenario::Ssp5_85, 2100.0, 0.0);
+        let deep = assess_global_ocean_acidification(SspScenario::Ssp2_45, 2050.0, 2000.0);
+        let surf = assess_global_ocean_acidification(SspScenario::Ssp2_45, 2050.0, 0.0);
+        assert_eq!(low.sites.len(), 10);
+        assert_eq!(high.sites.len(), 10);
+        for (a, b) in low.sites.iter().zip(high.sites.iter()) {
+            assert!(
+                b.projected_ph_total < a.projected_ph_total,
+                "SSP5-8.5 pH ({}) must be lower than SSP1-2.6 pH ({}) at {}",
+                b.projected_ph_total,
+                a.projected_ph_total,
+                a.site_name
+            );
+            assert!(
+                b.projected_omega_arag < a.projected_omega_arag,
+                "SSP5-8.5 Omega ({}) must be lower than SSP1-2.6 Omega ({}) at {}",
+                b.projected_omega_arag,
+                a.projected_omega_arag,
+                a.site_name
+            );
+            assert!(b.sst_anomaly_c > a.sst_anomaly_c);
+        }
+        for (s, d) in surf.sites.iter().zip(deep.sites.iter()) {
+            assert!(
+                d.projected_omega_arag < s.projected_omega_arag,
+                "Deep 2000m aragonite saturation ({}) should be lower than surface ({}) at {}",
+                d.projected_omega_arag,
+                s.projected_omega_arag,
+                s.site_name
+            );
+        }
+        let all = compare_all_ssp_ocean_audits(2100.0, 0.0);
+        assert_eq!(all.len(), 5);
+        let csv = high.to_csv();
+        assert_eq!(csv.lines().count(), 11);
+        let json = high.to_json_pretty().expect("serialize ocean audit");
+        let parsed: OceanAcidificationAuditReport =
+            serde_json::from_str(&json).expect("deserialize ocean audit");
+        assert_eq!(parsed.sites.len(), 10);
     }
 }
