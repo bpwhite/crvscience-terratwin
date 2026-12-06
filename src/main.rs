@@ -28,10 +28,12 @@ use std::time::Duration;
 use terratwin_climate_hub::{
     db::{ClimateDatabase, RetentionPolicy, ZarrCompressionCodec},
     physics::{
-        assess_global_heat_hazards, assess_global_ocean_acidification, assess_location_heat_hazard,
-        assess_ocean_site_stress, assess_tipping_points, compare_all_ssp_heat_audits,
-        compare_all_ssp_ocean_audits, compare_all_ssp_tipping_audits, compare_ssp_pathways,
-        MarineEcosystemStressTier, OceanAcidificationAuditReport, SimulationConfig,
+        assess_coastal_slr_site, assess_global_heat_hazards, assess_global_ocean_acidification,
+        assess_global_slr_budget, assess_location_heat_hazard, assess_ocean_site_stress,
+        assess_tipping_points, compare_all_ssp_heat_audits, compare_all_ssp_ocean_audits,
+        compare_all_ssp_slr_audits, compare_all_ssp_tipping_audits, compare_ssp_pathways,
+        compute_gmsl_budget_components, CoastalFloodRiskTier, MarineEcosystemStressTier,
+        OceanAcidificationAuditReport, SimulationConfig, SlrBudgetAuditReport,
     },
     schema::{HubSchema, SspScenario},
     worker::{run_single_headless_cycle, BackgroundCoordinator},
@@ -237,6 +239,34 @@ enum Commands {
         #[arg(long, default_value_t = 35.0)]
         salinity: f64,
         /// Audit all 5 IPCC SSP pathways (`SSP1-1.9` through `SSP5-8.5`) across 10 benchmark ecosystems
+        #[arg(long, default_value_t = false)]
+        all_ssp: bool,
+        /// Output format (`table`, `json`, or `csv`)
+        #[arg(long, default_value = "table")]
+        format: String,
+        /// Optional output file path (writes stdout when omitted)
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
+
+    /// Audit coupled cryosphere & regional sea-level rise (SLR) budget + Hunter (2012) coastal flood amplification
+    SlrAudit {
+        /// Target horizon year (1950.0 .. 2100.0)
+        #[arg(long, default_value_t = 2100.0)]
+        year: f64,
+        /// Optional custom latitude (-90 .. 90) paired with --lon
+        #[arg(long)]
+        lat: Option<f64>,
+        /// Optional custom longitude (-180 .. 180) paired with --lat
+        #[arg(long)]
+        lon: Option<f64>,
+        /// Local vertical land subsidence rate (mm/yr) for custom --lat/--lon site
+        #[arg(long, default_value_t = 1.5)]
+        subsidence_mm_yr: f64,
+        /// Gumbel extreme sea-level scale parameter (cm) for custom --lat/--lon site
+        #[arg(long, default_value_t = 16.0)]
+        gumbel_scale_cm: f64,
+        /// Audit all 5 IPCC SSP pathways (`SSP1-1.9` through `SSP5-8.5`) across 10 coastal cities
         #[arg(long, default_value_t = false)]
         all_ssp: bool,
         /// Output format (`table`, `json`, or `csv`)
@@ -673,6 +703,108 @@ fn main() -> Result<()> {
                 std::fs::write(out_path, &rendered)?;
                 info!(
                     "Wrote ocean acidification & MHW stress audit ({}) to {}",
+                    format,
+                    out_path.display()
+                );
+            } else {
+                println!("{rendered}");
+            }
+            Ok(())
+        }
+
+        Some(Commands::SlrAudit {
+            year,
+            lat,
+            lon,
+            subsidence_mm_yr,
+            gumbel_scale_cm,
+            all_ssp,
+            format,
+            output,
+        }) => {
+            let fmt = format.trim().to_ascii_lowercase();
+            let rendered = if let (Some(la), Some(lo)) = (lat, lon) {
+                let st = assess_coastal_slr_site(
+                    "CustomCoastalSite",
+                    la,
+                    lo,
+                    subsidence_mm_yr,
+                    gumbel_scale_cm,
+                    ssp,
+                    year,
+                );
+                let yr = year.clamp(1950.0, 2100.0);
+                let co2 = ssp.co2_ppm_at_year(yr);
+                let (
+                    thermosteric_cm,
+                    glaciers_cm,
+                    greenland_cm,
+                    antarctica_cm,
+                    land_water_cm,
+                    total_gmsl_cm,
+                ) = compute_gmsl_budget_components(ssp, yr);
+                let rep = SlrBudgetAuditReport {
+                    scenario: ssp.code().to_string(),
+                    target_year: yr,
+                    co2_ppm: co2,
+                    global_gmst_anomaly_c:
+                        terratwin_climate_hub::physics::transient_global_warming_c(co2),
+                    thermosteric_cm,
+                    glaciers_cm,
+                    greenland_cm,
+                    antarctica_cm,
+                    land_water_cm,
+                    total_gmsl_cm,
+                    severe_or_chronic_site_count: usize::from(matches!(
+                        st.risk_tier,
+                        CoastalFloodRiskTier::Severe | CoastalFloodRiskTier::Chronic
+                    )),
+                    sites: vec![st],
+                };
+                match fmt.as_str() {
+                    "json" => rep.to_json_pretty()?,
+                    "csv" => rep.to_csv(),
+                    _ => rep.format_table(),
+                }
+            } else if all_ssp {
+                let reports = compare_all_ssp_slr_audits(year);
+                match fmt.as_str() {
+                    "json" => serde_json::to_string_pretty(&reports)?,
+                    "csv" => {
+                        let mut csv = String::from(
+                            "scenario,target_year,total_gmsl_cm,thermosteric_cm,glaciers_cm,greenland_cm,antarctica_cm,land_water_cm,site_name,lat_deg,lon_deg,gris_fingerprint,ais_fingerprint,subsidence_cm,regional_slr_cm,gumbel_scale_cm,flood_amplification_factor,projected_100yr_return_yr,risk_tier\n",
+                        );
+                        for rep in &reports {
+                            let part = rep.to_csv();
+                            if let Some((_, body)) = part.split_once('\n') {
+                                csv.push_str(body);
+                            }
+                        }
+                        csv
+                    }
+                    _ => reports
+                        .iter()
+                        .map(|r| r.format_table())
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                }
+            } else {
+                let rep = assess_global_slr_budget(ssp, year);
+                match fmt.as_str() {
+                    "json" => rep.to_json_pretty()?,
+                    "csv" => rep.to_csv(),
+                    _ => rep.format_table(),
+                }
+            };
+            if let Some(ref out_path) = output {
+                if let Some(parent) = out_path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                }
+                std::fs::write(out_path, &rendered)?;
+                info!(
+                    "Wrote cryosphere & sea-level rise budget audit ({}) to {}",
                     format,
                     out_path.display()
                 );

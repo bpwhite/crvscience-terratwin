@@ -5759,6 +5759,307 @@ impl OceanAcidificationAuditReport {
     }
 }
 
+/// Coastal extreme sea-level (ESL) flood amplification risk tier based on projected
+/// return period of the historical 100-year coastal flood event (Hunter 2012).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum CoastalFloodRiskTier {
+    Baseline,
+    Elevated,
+    High,
+    Severe,
+    Chronic,
+}
+
+impl CoastalFloodRiskTier {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Baseline => "Baseline",
+            Self::Elevated => "Elevated",
+            Self::High => "High",
+            Self::Severe => "Severe",
+            Self::Chronic => "Chronic",
+        }
+    }
+}
+
+/// Regional sea-level rise & Hunter (2012) extreme coastal flood amplification report
+/// for a single coastal observatory or custom coordinate.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct CoastalSlrSiteReport {
+    pub site_name: String,
+    pub lat_deg: f64,
+    pub lon_deg: f64,
+    pub gris_fingerprint: f64,
+    pub ais_fingerprint: f64,
+    pub subsidence_mm_yr: f64,
+    pub subsidence_cm: f64,
+    pub regional_slr_cm: f64,
+    pub gumbel_scale_cm: f64,
+    pub flood_amplification_factor: f64,
+    pub projected_100yr_return_yr: f64,
+    pub risk_tier: CoastalFloodRiskTier,
+}
+
+/// IPCC AR6 Chapter 9 coupled Cryosphere & Global/Regional Sea-Level Rise (SLR) budget
+/// relative to the 1995-2014 baseline, decomposing steric, glacier, GrIS, AIS, and LWS
+/// contributions alongside extreme coastal flood return-period amplification.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct SlrBudgetAuditReport {
+    pub scenario: String,
+    pub target_year: f64,
+    pub co2_ppm: f64,
+    pub global_gmst_anomaly_c: f64,
+    pub thermosteric_cm: f64,
+    pub glaciers_cm: f64,
+    pub greenland_cm: f64,
+    pub antarctica_cm: f64,
+    pub land_water_cm: f64,
+    pub total_gmsl_cm: f64,
+    pub severe_or_chronic_site_count: usize,
+    pub sites: Vec<CoastalSlrSiteReport>,
+}
+
+/// Computes the global mean sea-level rise (GMSL) component budget (cm relative to 1995-2014)
+/// for a given IPCC SSP scenario and target horizon year (`1950..=2100`).
+pub fn compute_gmsl_budget_components(
+    scenario: SspScenario,
+    target_year: f64,
+) -> (f64, f64, f64, f64, f64, f64) {
+    let yr = target_year.clamp(1950.0, 2100.0);
+    let co2 = scenario.co2_ppm_at_year(yr);
+    let dt_trans = transient_global_warming_c(co2);
+    let dt_above_ref = (dt_trans - 0.85).max(0.0);
+    let elapsed_frac = ((yr - 2005.0).max(0.0) / 95.0).clamp(0.0, 1.0);
+    let time_scale = elapsed_frac.powf(0.85);
+
+    // Calibrated to IPCC AR6 WG1 Table 9.9 (2100 medians relative to 1995-2014):
+    // Thermosteric expansion (~14 cm SSP1-1.9, ~20 cm SSP2-4.5, ~30 cm SSP5-8.5)
+    let thermosteric_cm = (9.5 + 4.8 * dt_above_ref) * time_scale;
+    // Mountain glaciers & ice caps (bounded by ~32 cm SLE glacier reservoir)
+    let glaciers_cm = ((8.5 + 3.4 * dt_above_ref) * time_scale).min(32.0);
+    // Greenland Ice Sheet (SMB + dynamic discharge accelerating above +1.5C)
+    let gris_accel = (dt_trans - 1.5).max(0.0).powf(1.35) * 2.4;
+    let greenland_cm = (4.0 + 2.1 * dt_above_ref + gris_accel) * elapsed_frac.powf(1.1);
+    // Antarctic Ice Sheet (basal shelf melt + WAIS MISI acceleration above +2.0C)
+    let ais_accel = (dt_trans - 2.0).max(0.0).powf(1.45) * 2.1;
+    let antarctica_cm = (6.5 + 1.4 * dt_above_ref + ais_accel) * elapsed_frac.powf(1.05);
+    // Land water storage (groundwater depletion minus reservoir impoundment)
+    let land_water_cm = 3.2 * elapsed_frac;
+
+    let total_gmsl_cm =
+        thermosteric_cm + glaciers_cm + greenland_cm + antarctica_cm + land_water_cm;
+    (
+        thermosteric_cm,
+        glaciers_cm,
+        greenland_cm,
+        antarctica_cm,
+        land_water_cm,
+        total_gmsl_cm,
+    )
+}
+
+/// Evaluates gravitational-rotational-deformational (GRD) sea-level fingerprints (Mitrovica 2001)
+/// and Hunter (2012) extreme coastal flood amplification for a coastal site.
+pub fn assess_coastal_slr_site(
+    site_name: &str,
+    lat_deg: f64,
+    lon_deg: f64,
+    subsidence_mm_yr: f64,
+    gumbel_scale_cm: f64,
+    scenario: SspScenario,
+    target_year: f64,
+) -> CoastalSlrSiteReport {
+    let yr = target_year.clamp(1950.0, 2100.0);
+    let la = lat_deg.clamp(-90.0, 90.0);
+    let lo = lon_deg.clamp(-180.0, 180.0);
+    let (thermosteric_cm, glaciers_cm, greenland_cm, antarctica_cm, land_water_cm, _) =
+        compute_gmsl_budget_components(scenario, yr);
+
+    // Great-circle angular distance (degrees) from Greenland (72N, -40E) and WAIS (-78S, -105E)
+    let ang_deg = |lat1: f64, lon1: f64, lat2: f64, lon2: f64| -> f64 {
+        let (p1, p2) = (lat1.to_radians(), lat2.to_radians());
+        let dl = (lon2 - lon1).to_radians();
+        let cos_c = (p1.sin() * p2.sin() + p1.cos() * p2.cos() * dl.cos()).clamp(-1.0, 1.0);
+        cos_c.acos().to_degrees()
+    };
+    let d_gris = ang_deg(la, lo, 72.0, -40.0);
+    let d_ais = ang_deg(la, lo, -78.0, -105.0);
+
+    // Normalized GRD fingerprint: near-field (<25 deg) drops below 0.35x; far-field (>80 deg) rises to ~1.22x
+    let gris_fingerprint = (0.15 + 1.08 * ((d_gris - 15.0) / 85.0).clamp(0.0, 1.0)).clamp(0.15, 1.25);
+    let ais_fingerprint = (0.20 + 1.05 * ((d_ais - 15.0) / 90.0).clamp(0.0, 1.0)).clamp(0.20, 1.25);
+
+    let elapsed_yr = (yr - 2005.0).max(0.0);
+    let subsidence_cm = subsidence_mm_yr.max(0.0) * 0.1 * elapsed_yr;
+    let regional_slr_cm = thermosteric_cm
+        + glaciers_cm
+        + greenland_cm * gris_fingerprint
+        + antarctica_cm * ais_fingerprint
+        + land_water_cm
+        + subsidence_cm;
+
+    let scale = gumbel_scale_cm.clamp(6.0, 45.0);
+    let flood_amplification_factor = (regional_slr_cm / scale).min(12.0).exp();
+    let projected_100yr_return_yr = (100.0 / flood_amplification_factor).clamp(0.05, 100.0);
+
+    let risk_tier = if projected_100yr_return_yr <= 1.0 {
+        CoastalFloodRiskTier::Chronic
+    } else if projected_100yr_return_yr <= 5.0 {
+        CoastalFloodRiskTier::Severe
+    } else if projected_100yr_return_yr <= 20.0 {
+        CoastalFloodRiskTier::High
+    } else if projected_100yr_return_yr <= 50.0 {
+        CoastalFloodRiskTier::Elevated
+    } else {
+        CoastalFloodRiskTier::Baseline
+    };
+
+    CoastalSlrSiteReport {
+        site_name: site_name.to_string(),
+        lat_deg: la,
+        lon_deg: lo,
+        gris_fingerprint,
+        ais_fingerprint,
+        subsidence_mm_yr: subsidence_mm_yr.max(0.0),
+        subsidence_cm,
+        regional_slr_cm,
+        gumbel_scale_cm: scale,
+        flood_amplification_factor,
+        projected_100yr_return_yr,
+        risk_tier,
+    }
+}
+
+/// Evaluates the coupled Cryosphere & Sea-Level Rise budget across 10 benchmark coastal cities.
+pub fn assess_global_slr_budget(
+    scenario: SspScenario,
+    target_year: f64,
+) -> SlrBudgetAuditReport {
+    let yr = target_year.clamp(1950.0, 2100.0);
+    let co2 = scenario.co2_ppm_at_year(yr);
+    let gmst = transient_global_warming_c(co2);
+    let (thermosteric_cm, glaciers_cm, greenland_cm, antarctica_cm, land_water_cm, total_gmsl_cm) =
+        compute_gmsl_budget_components(scenario, yr);
+
+    // (Name, lat, lon, subsidence_mm_yr, gumbel_scale_cm)
+    let benchmarks: [(&str, f64, f64, f64, f64); 10] = [
+        ("Miami, USA", 25.76, -80.19, 1.5, 14.0),
+        ("New York, USA", 40.71, -74.01, 1.8, 22.0),
+        ("Rotterdam, Netherlands", 51.92, 4.48, 1.2, 24.0),
+        ("Venice, Italy", 45.44, 12.32, 2.2, 16.0),
+        ("Alexandria, Egypt", 31.20, 29.92, 2.0, 12.0),
+        ("Mumbai, India", 19.08, 72.88, 1.4, 15.0),
+        ("Dhaka / Sundarbans", 22.35, 89.80, 5.0, 20.0),
+        ("Jakarta, Indonesia", -6.20, 106.85, 8.5, 13.0),
+        ("Tokyo, Japan", 35.68, 139.69, 1.5, 18.0),
+        ("Honolulu, USA", 21.31, -157.86, 0.4, 10.0),
+    ];
+
+    let mut sites = Vec::with_capacity(benchmarks.len());
+    let mut severe_or_chronic_site_count = 0usize;
+    for (name, lat, lon, sub_mm, scale_cm) in benchmarks {
+        let st = assess_coastal_slr_site(name, lat, lon, sub_mm, scale_cm, scenario, yr);
+        if matches!(
+            st.risk_tier,
+            CoastalFloodRiskTier::Severe | CoastalFloodRiskTier::Chronic
+        ) {
+            severe_or_chronic_site_count += 1;
+        }
+        sites.push(st);
+    }
+
+    SlrBudgetAuditReport {
+        scenario: scenario.code().to_string(),
+        target_year: yr,
+        co2_ppm: co2,
+        global_gmst_anomaly_c: gmst,
+        thermosteric_cm,
+        glaciers_cm,
+        greenland_cm,
+        antarctica_cm,
+        land_water_cm,
+        total_gmsl_cm,
+        severe_or_chronic_site_count,
+        sites,
+    }
+}
+
+/// Evaluates the coupled Cryosphere & Sea-Level Rise budget across all 5 IPCC SSP pathways.
+pub fn compare_all_ssp_slr_audits(target_year: f64) -> Vec<SlrBudgetAuditReport> {
+    SspScenario::ALL
+        .iter()
+        .map(|&ssp| assess_global_slr_budget(ssp, target_year))
+        .collect()
+}
+
+impl SlrBudgetAuditReport {
+    pub fn to_json_pretty(&self) -> Result<String> {
+        Ok(serde_json::to_string_pretty(self)?)
+    }
+
+    pub fn to_csv(&self) -> String {
+        let mut out = String::from(
+            "scenario,target_year,total_gmsl_cm,thermosteric_cm,glaciers_cm,greenland_cm,antarctica_cm,land_water_cm,site_name,lat_deg,lon_deg,gris_fingerprint,ais_fingerprint,subsidence_cm,regional_slr_cm,gumbel_scale_cm,flood_amplification_factor,projected_100yr_return_yr,risk_tier\n",
+        );
+        for s in &self.sites {
+            out.push_str(&format!(
+                "{},{:.1},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},\"{}\",{:.2},{:.2},{:.3},{:.3},{:.2},{:.2},{:.1},{:.2},{:.2},{}\n",
+                self.scenario,
+                self.target_year,
+                self.total_gmsl_cm,
+                self.thermosteric_cm,
+                self.glaciers_cm,
+                self.greenland_cm,
+                self.antarctica_cm,
+                self.land_water_cm,
+                s.site_name,
+                s.lat_deg,
+                s.lon_deg,
+                s.gris_fingerprint,
+                s.ais_fingerprint,
+                s.subsidence_cm,
+                s.regional_slr_cm,
+                s.gumbel_scale_cm,
+                s.flood_amplification_factor,
+                s.projected_100yr_return_yr,
+                s.risk_tier.as_str(),
+            ));
+        }
+        out
+    }
+
+    pub fn format_table(&self) -> String {
+        let mut out = format!(
+            "=== TerraTwin Cryosphere & Sea-Level Rise Budget ({}, Year {:.1}, GMSL={:.1} cm [Steric {:.1} + Glac {:.1} + GrIS {:.1} + AIS {:.1} + LWS {:.1}]) ===\n",
+            self.scenario,
+            self.target_year,
+            self.total_gmsl_cm,
+            self.thermosteric_cm,
+            self.glaciers_cm,
+            self.greenland_cm,
+            self.antarctica_cm,
+            self.land_water_cm
+        );
+        out.push_str(&format!(
+            "{:<24} {:>7} {:>7} {:>8} {:>9} {:>9} {:>10}\n",
+            "Coastal City", "GrIS_fp", "Subs_cm", "RSL_cm", "Amp_x", "100yr->yr", "Risk"
+        ));
+        for s in &self.sites {
+            out.push_str(&format!(
+                "{:<24} {:>7.2} {:>7.1} {:>8.1} {:>8.1}x {:>8.2}y {:>10}\n",
+                s.site_name,
+                s.gris_fingerprint,
+                s.subsidence_cm,
+                s.regional_slr_cm,
+                s.flood_amplification_factor,
+                s.projected_100yr_return_yr,
+                s.risk_tier.as_str(),
+            ));
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5896,6 +6197,50 @@ mod tests {
         let json = high.to_json_pretty().expect("serialize ocean audit");
         let parsed: OceanAcidificationAuditReport =
             serde_json::from_str(&json).expect("deserialize ocean audit");
+        assert_eq!(parsed.sites.len(), 10);
+    }
+
+    #[test]
+    fn slr_budget_audit_decomposes_components_and_scales_monotonically_across_ssps() {
+        let low = assess_global_slr_budget(SspScenario::Ssp1_19, 2100.0);
+        let mid = assess_global_slr_budget(SspScenario::Ssp2_45, 2100.0);
+        let high = assess_global_slr_budget(SspScenario::Ssp5_85, 2100.0);
+
+        assert_eq!(low.sites.len(), 10);
+        assert_eq!(high.sites.len(), 10);
+        let sum_high = high.thermosteric_cm
+            + high.glaciers_cm
+            + high.greenland_cm
+            + high.antarctica_cm
+            + high.land_water_cm;
+        assert!((sum_high - high.total_gmsl_cm).abs() < 1e-9);
+        assert!(mid.total_gmsl_cm > low.total_gmsl_cm);
+        assert!(high.total_gmsl_cm > mid.total_gmsl_cm);
+        assert!(high.greenland_cm > low.greenland_cm);
+        assert!(high.antarctica_cm > low.antarctica_cm);
+
+        // Near-field Rotterdam should have lower GrIS fingerprint than far-field Honolulu
+        let rot = high
+            .sites
+            .iter()
+            .find(|s| s.site_name.contains("Rotterdam"))
+            .expect("Rotterdam site");
+        let hnl = high
+            .sites
+            .iter()
+            .find(|s| s.site_name.contains("Honolulu"))
+            .expect("Honolulu site");
+        assert!(rot.gris_fingerprint < hnl.gris_fingerprint);
+        assert!(hnl.flood_amplification_factor > 10.0);
+        assert!(hnl.projected_100yr_return_yr < 10.0);
+
+        let all = compare_all_ssp_slr_audits(2100.0);
+        assert_eq!(all.len(), 5);
+        let csv = high.to_csv();
+        assert_eq!(csv.lines().count(), 11);
+        let json = high.to_json_pretty().expect("serialize slr audit");
+        let parsed: SlrBudgetAuditReport =
+            serde_json::from_str(&json).expect("deserialize slr audit");
         assert_eq!(parsed.sites.len(), 10);
     }
 }

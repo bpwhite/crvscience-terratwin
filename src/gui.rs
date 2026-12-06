@@ -40,10 +40,11 @@ use crate::interp::{
     PressureExtrema,
 };
 use crate::physics::{
-    assess_global_heat_hazards, assess_global_ocean_acidification, assess_location_heat_hazard,
-    assess_ocean_site_stress, assess_tipping_points, compare_ssp_pathways,
+    assess_coastal_slr_site, assess_global_heat_hazards, assess_global_ocean_acidification,
+    assess_global_slr_budget, assess_location_heat_hazard, assess_ocean_site_stress,
+    assess_tipping_points, compare_ssp_pathways, compute_gmsl_budget_components,
     compute_land_cryosphere_profile_from_grids_at_doy, compute_ocean_ctd_profile_from_grids,
-    compute_vertical_sounding_from_grids, MarineEcosystemStressTier,
+    compute_vertical_sounding_from_grids, CoastalFloodRiskTier, MarineEcosystemStressTier,
     elevation_slope_m_per_deg, regional_cmip6_delta_t_c, snapshot_regional_delta_t_c,
     synthetic_planetary_elevation_m, ClimateRegion, HeatHazardTier, LandCryosphereProfile,
     SimulationConfig, TippingStatus,
@@ -1079,6 +1080,41 @@ impl TerraTwinGuiApp {
         }
     }
 
+    fn export_slr_audit_file(&mut self, as_csv: bool) {
+        let report = assess_global_slr_budget(self.sim_cfg.scenario, self.ssp_compare_year);
+        let ext = if as_csv { "csv" } else { "json" };
+        let filter_name = if as_csv { "CSV Table" } else { "JSON Report" };
+        if let Some(out_file) = rfd::FileDialog::new()
+            .set_title("Export Cryosphere & Sea-Level Rise Budget Audit")
+            .add_filter(filter_name, &[ext])
+            .set_file_name(format!(
+                "terratwin_slr_audit_{}_{:.0}.{ext}",
+                self.sim_cfg.scenario.code(),
+                report.target_year
+            ))
+            .save_file()
+        {
+            let content = if as_csv {
+                Ok(report.to_csv())
+            } else {
+                report.to_json_pretty()
+            };
+            match content.and_then(|body| Ok(std::fs::write(&out_file, body)?)) {
+                Ok(()) => {
+                    self.export_status_msg = format!(
+                        "SLR audit {} ({}) -> {}",
+                        ext.to_ascii_uppercase(),
+                        report.scenario,
+                        out_file.display()
+                    );
+                }
+                Err(e) => {
+                    self.export_status_msg = format!("SLR audit export failed: {e}");
+                }
+            }
+        }
+    }
+
     fn apply_palette_command(&mut self, cmd: &PaletteAction) {
         let schema = self.workers.coordinator.schema().clone();
         match cmd {
@@ -1163,6 +1199,12 @@ impl TerraTwinGuiApp {
             }
             PaletteAction::ExportOceanAuditJson => {
                 self.export_ocean_audit_file(false);
+            }
+            PaletteAction::ExportSlrAuditCsv => {
+                self.export_slr_audit_file(true);
+            }
+            PaletteAction::ExportSlrAuditJson => {
+                self.export_slr_audit_file(false);
             }
             PaletteAction::ExportVisibleZarr => {
                 let (plat, plon) = self.pinned_coord;
@@ -1400,6 +1442,18 @@ impl TerraTwinGuiApp {
                 title: "Export Ocean Acidification & MHW Stress Audit JSON".into(),
                 subtitle: format!("Save structured ocean acidification & calcification JSON report for {} ({:.0})", self.sim_cfg.scenario.code(), self.ssp_compare_year),
                 action: PaletteAction::ExportOceanAuditJson,
+            },
+            PaletteEntry {
+                category: "Export",
+                title: "Export Cryosphere & Sea-Level Rise Budget Audit CSV".into(),
+                subtitle: format!("Save 10-city GRD fingerprint, GMSL budget & 100-yr flood amplification CSV for {} ({:.0})", self.sim_cfg.scenario.code(), self.ssp_compare_year),
+                action: PaletteAction::ExportSlrAuditCsv,
+            },
+            PaletteEntry {
+                category: "Export",
+                title: "Export Cryosphere & Sea-Level Rise Budget Audit JSON".into(),
+                subtitle: format!("Save structured steric/glacier/GrIS/AIS sea-level rise JSON report for {} ({:.0})", self.sim_cfg.scenario.code(), self.ssp_compare_year),
+                action: PaletteAction::ExportSlrAuditJson,
             },
             PaletteEntry {
                 category: "Export",
@@ -2079,6 +2133,7 @@ impl TerraTwinGuiApp {
                     let mut export_tipping_fmt: Option<bool> = None;
                     let mut export_heat_fmt: Option<bool> = None;
                     let mut export_ocean_fmt: Option<bool> = None;
+                    let mut export_slr_fmt: Option<bool> = None;
                     ui.horizontal(|ui| {
                         if ui.small_button("Export SSP JSON...").clicked() {
                             export_ssp_fmt = Some(false);
@@ -2235,6 +2290,59 @@ impl TerraTwinGuiApp {
                         }
                     });
 
+                    ui.separator();
+                    let (steric_cm, glac_cm, gris_cm, ais_cm, lws_cm, gmsl_cm) =
+                        compute_gmsl_budget_components(
+                            self.sim_cfg.scenario,
+                            self.ssp_compare_year,
+                        );
+                    let pin_slr = assess_coastal_slr_site(
+                        "PinnedCoord",
+                        plat,
+                        plon,
+                        1.5,
+                        16.0,
+                        self.sim_cfg.scenario,
+                        self.ssp_compare_year,
+                    );
+                    let slr_col = match pin_slr.risk_tier {
+                        CoastalFloodRiskTier::Baseline => Color32::from_rgb(52, 211, 153),
+                        CoastalFloodRiskTier::Elevated => Color32::from_rgb(163, 230, 53),
+                        CoastalFloodRiskTier::High => Color32::from_rgb(251, 191, 36),
+                        CoastalFloodRiskTier::Severe => Color32::from_rgb(251, 146, 60),
+                        CoastalFloodRiskTier::Chronic => Color32::from_rgb(248, 113, 113),
+                    };
+                    ui.strong(format!(
+                        "Cryosphere & Sea-Level Rise Budget ({:.0})",
+                        self.ssp_compare_year
+                    ));
+                    ui.small(format!(
+                        "GMSL {:.1} cm (Steric {:.1} | Glac {:.1} | GrIS {:.1} | AIS {:.1} | LWS {:.1})",
+                        gmsl_cm, steric_cm, glac_cm, gris_cm, ais_cm, lws_cm
+                    ));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.small(format!(
+                            "Local RSL {:.1} cm | GrIS_fp {:.2} | Flood Amp {:.1}x (100y -> {:.1}y)",
+                            pin_slr.regional_slr_cm,
+                            pin_slr.gris_fingerprint,
+                            pin_slr.flood_amplification_factor,
+                            pin_slr.projected_100yr_return_yr
+                        ));
+                        ui.small(
+                            egui::RichText::new(pin_slr.risk_tier.as_str())
+                                .color(slr_col)
+                                .strong(),
+                        );
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.small_button("Export SLR JSON...").clicked() {
+                            export_slr_fmt = Some(false);
+                        }
+                        if ui.small_button("Export SLR CSV...").clicked() {
+                            export_slr_fmt = Some(true);
+                        }
+                    });
+
                     if self.transect_points.len() == 2 {
                         ui.separator();
                         let (a_la, a_lon) = self.transect_points[0];
@@ -2287,6 +2395,9 @@ impl TerraTwinGuiApp {
                     }
                     if let Some(as_csv) = export_ocean_fmt {
                         self.export_ocean_audit_file(as_csv);
+                    }
+                    if let Some(as_csv) = export_slr_fmt {
+                        self.export_slr_audit_file(as_csv);
                     }
                     ui.horizontal_wrapped(|ui| {
                         if ui.button("Export Zarr v3 Store...").clicked() {
@@ -4527,6 +4638,8 @@ enum PaletteAction {
     ExportHeatAuditJson,
     ExportOceanAuditCsv,
     ExportOceanAuditJson,
+    ExportSlrAuditCsv,
+    ExportSlrAuditJson,
     ExportVisibleZarr,
 }
 
