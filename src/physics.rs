@@ -6060,6 +6060,288 @@ impl SlrBudgetAuditReport {
     }
 }
 
+/// UNEP (1997) Aridity Index classification tier (`AI = P / PET`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum HydroDroughtTier {
+    Humid,
+    DrySubHumid,
+    SemiArid,
+    Arid,
+    HyperArid,
+}
+
+impl HydroDroughtTier {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            HydroDroughtTier::Humid => "Humid",
+            HydroDroughtTier::DrySubHumid => "Dry-SubHumid",
+            HydroDroughtTier::SemiArid => "Semi-Arid",
+            HydroDroughtTier::Arid => "Arid",
+            HydroDroughtTier::HyperArid => "Hyper-Arid",
+        }
+    }
+
+    pub fn from_aridity_index(ai: f64) -> Self {
+        if ai < 0.05 {
+            HydroDroughtTier::HyperArid
+        } else if ai < 0.20 {
+            HydroDroughtTier::Arid
+        } else if ai < 0.50 {
+            HydroDroughtTier::SemiArid
+        } else if ai < 0.65 {
+            HydroDroughtTier::DrySubHumid
+        } else {
+            HydroDroughtTier::Humid
+        }
+    }
+}
+
+/// Coupled hydroclimate, Penman-Monteith/Bolton PET, UNEP Aridity Index, and Clausius-Clapeyron
+/// extreme precipitation scaling diagnostic for a single river basin or coordinate.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct HydroclimateSiteReport {
+    pub basin_name: String,
+    pub lat_deg: f64,
+    pub lon_deg: f64,
+    pub local_warming_c: f64,
+    pub baseline_precip_mm_yr: f64,
+    pub projected_precip_mm_yr: f64,
+    pub baseline_pet_mm_yr: f64,
+    pub projected_pet_mm_yr: f64,
+    pub p_minus_e_mm_yr: f64,
+    pub baseline_aridity_index: f64,
+    pub projected_aridity_index: f64,
+    pub aridity_delta_pct: f64,
+    pub cc_extreme_precip_multiplier: f64,
+    pub drought_tier: HydroDroughtTier,
+}
+
+/// Global/multi-basin hydroclimate aridity & Clausius-Clapeyron extreme precipitation audit report.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct HydroclimateAuditReport {
+    pub scenario: String,
+    pub target_year: f64,
+    pub co2_ppm: f64,
+    pub global_gmst_anomaly_c: f64,
+    pub global_cc_extreme_multiplier: f64,
+    pub arid_or_semiarid_basin_count: usize,
+    pub basins: Vec<HydroclimateSiteReport>,
+}
+
+/// Evaluates coupled hydroclimate aridity (`AI = P / PET`), atmospheric evaporative demand (`PET`),
+/// Held-Soden (2006) thermodynamic precipitation shift, and Clausius-Clapeyron extreme 1-day
+/// precipitation scaling (`~7%/°C`) at a given coordinate.
+pub fn assess_hydroclimate_site(
+    basin_name: &str,
+    lat_deg: f64,
+    lon_deg: f64,
+    baseline_precip_override_mm_yr: Option<f64>,
+    scenario: SspScenario,
+    target_year: f64,
+) -> HydroclimateSiteReport {
+    let yr = if target_year.is_finite() {
+        target_year.clamp(1950.0, 2100.0)
+    } else {
+        2050.0
+    };
+    let la = if lat_deg.is_finite() {
+        lat_deg.clamp(-89.5, 89.5)
+    } else {
+        0.0
+    };
+    let lo = if lon_deg.is_finite() {
+        lon_deg.clamp(-180.0, 180.0)
+    } else {
+        0.0
+    };
+
+    let co2 = scenario.co2_ppm_at_year(yr);
+    let gmst = transient_global_warming_c(co2);
+    let abs_lat = la.abs();
+    // Land warming amplification (~1.25x GMST) modulated by high-latitude polar amplification
+    let lat_amp = 1.18 + 0.85 * ((abs_lat - 25.0).max(0.0) / 65.0).powf(1.6);
+    let local_warming_c = (gmst * lat_amp).max(0.0);
+
+    // Zonal-mean climatological annual precipitation fallback when no basin override is provided
+    let baseline_precip_mm_yr = match baseline_precip_override_mm_yr {
+        Some(p) if p.is_finite() && p >= 0.0 => p.clamp(15.0, 6000.0),
+        _ => {
+            let itcz = 1950.0 * (-(abs_lat / 14.0).powi(2)).exp();
+            let midlat = 780.0 * (-((abs_lat - 50.0) / 18.0).powi(2)).exp();
+            let sub_dip = -460.0 * (-((abs_lat - 26.0) / 10.0).powi(2)).exp();
+            (420.0 + itcz + midlat + sub_dip).clamp(60.0, 3200.0)
+        }
+    };
+
+    // Baseline annual Potential Evapotranspiration (PET, mm/yr) from radiative-latitude gradient
+    let cos_lat = la.to_radians().cos().max(0.15);
+    let baseline_pet_mm_yr = (280.0 + 1480.0 * cos_lat.powf(1.15)).clamp(260.0, 2100.0);
+
+    // Penman-Monteith / Bolton VPD evaporative demand sensitivity (~5.8%/C linear + quadratic vapor-pressure curvature)
+    let pet_mult = 1.0 + 0.058 * local_warming_c + 0.0025 * local_warming_c * local_warming_c;
+    let projected_pet_mm_yr = (baseline_pet_mm_yr * pet_mult).max(1.0);
+
+    // Held & Soden (2006) "wet-get-wetter, dry-get-drier" + subtropical dry-zone expansion
+    let precip_sensitivity_per_c = if (15.0..=38.0).contains(&abs_lat) {
+        -0.028
+    } else if abs_lat < 12.0 || abs_lat > 48.0 {
+        0.022
+    } else {
+        -0.008
+    };
+    let precip_mult = (1.0 + precip_sensitivity_per_c * local_warming_c).clamp(0.45, 1.45);
+    let projected_precip_mm_yr = (baseline_precip_mm_yr * precip_mult).max(5.0);
+
+    let baseline_aridity_index = baseline_precip_mm_yr / baseline_pet_mm_yr.max(1.0);
+    let projected_aridity_index = projected_precip_mm_yr / projected_pet_mm_yr.max(1.0);
+    let aridity_delta_pct =
+        100.0 * (projected_aridity_index - baseline_aridity_index) / baseline_aridity_index.max(1e-6);
+    let p_minus_e_mm_yr = projected_precip_mm_yr - projected_pet_mm_yr;
+
+    // Clausius-Clapeyron extreme 1-day precipitation scaling (~7.0%/C: exp(0.068 * dT_local))
+    let cc_extreme_precip_multiplier = (0.068 * local_warming_c).min(3.0).exp();
+    let drought_tier = HydroDroughtTier::from_aridity_index(projected_aridity_index);
+
+    HydroclimateSiteReport {
+        basin_name: basin_name.to_string(),
+        lat_deg: la,
+        lon_deg: lo,
+        local_warming_c,
+        baseline_precip_mm_yr,
+        projected_precip_mm_yr,
+        baseline_pet_mm_yr,
+        projected_pet_mm_yr,
+        p_minus_e_mm_yr,
+        baseline_aridity_index,
+        projected_aridity_index,
+        aridity_delta_pct,
+        cc_extreme_precip_multiplier,
+        drought_tier,
+    }
+}
+
+/// Evaluates coupled hydroclimate aridity, PET, and Clausius-Clapeyron extreme precipitation
+/// scaling across 10 benchmark global river basins.
+pub fn assess_global_hydroclimate_audit(
+    scenario: SspScenario,
+    target_year: f64,
+) -> HydroclimateAuditReport {
+    let yr = if target_year.is_finite() {
+        target_year.clamp(1950.0, 2100.0)
+    } else {
+        2050.0
+    };
+    let co2 = scenario.co2_ppm_at_year(yr);
+    let gmst = transient_global_warming_c(co2);
+    let global_cc_extreme_multiplier = (0.068 * gmst.max(0.0)).min(3.0).exp();
+
+    // (Basin Name, lat, lon, climatological baseline P mm/yr)
+    let benchmarks: [(&str, f64, f64, f64); 10] = [
+        ("Amazon Basin", -3.47, -62.22, 2280.0),
+        ("Colorado / SW US", 36.10, -112.10, 340.0),
+        ("Nile / Eastern Sahel", 15.60, 32.53, 210.0),
+        ("Murray-Darling, AU", -34.18, 142.16, 460.0),
+        ("Indus-Ganges Plain", 27.50, 77.20, 890.0),
+        ("Rhine / Central Europe", 50.10, 8.68, 840.0),
+        ("Yangtze Basin", 30.60, 114.30, 1180.0),
+        ("Mekong Basin", 14.05, 105.80, 1650.0),
+        ("Congo Basin", -0.72, 23.65, 1720.0),
+        ("Mississippi Basin", 38.63, -90.20, 960.0),
+    ];
+
+    let mut basins = Vec::with_capacity(benchmarks.len());
+    let mut arid_or_semiarid_basin_count = 0usize;
+    for (name, lat, lon, p_mm) in benchmarks {
+        let st = assess_hydroclimate_site(name, lat, lon, Some(p_mm), scenario, yr);
+        if matches!(
+            st.drought_tier,
+            HydroDroughtTier::SemiArid | HydroDroughtTier::Arid | HydroDroughtTier::HyperArid
+        ) {
+            arid_or_semiarid_basin_count += 1;
+        }
+        basins.push(st);
+    }
+
+    HydroclimateAuditReport {
+        scenario: scenario.code().to_string(),
+        target_year: yr,
+        co2_ppm: co2,
+        global_gmst_anomaly_c: gmst,
+        global_cc_extreme_multiplier,
+        arid_or_semiarid_basin_count,
+        basins,
+    }
+}
+
+/// Evaluates the coupled hydroclimate aridity & Clausius-Clapeyron audit across all 5 IPCC SSP pathways.
+pub fn compare_all_ssp_hydro_audits(target_year: f64) -> Vec<HydroclimateAuditReport> {
+    SspScenario::ALL
+        .iter()
+        .map(|&ssp| assess_global_hydroclimate_audit(ssp, target_year))
+        .collect()
+}
+
+impl HydroclimateAuditReport {
+    pub fn to_json_pretty(&self) -> Result<String> {
+        Ok(serde_json::to_string_pretty(self)?)
+    }
+
+    pub fn to_csv(&self) -> String {
+        let mut out = String::from(
+            "scenario,target_year,co2_ppm,global_gmst_anomaly_c,basin_name,lat_deg,lon_deg,local_warming_c,baseline_precip_mm_yr,projected_precip_mm_yr,baseline_pet_mm_yr,projected_pet_mm_yr,p_minus_e_mm_yr,baseline_aridity_index,projected_aridity_index,aridity_delta_pct,cc_extreme_precip_multiplier,drought_tier\n",
+        );
+        for b in &self.basins {
+            out.push_str(&format!(
+                "{},{:.1},{:.1},{:.3},\"{}\",{:.2},{:.2},{:.2},{:.1},{:.1},{:.1},{:.1},{:.1},{:.3},{:.3},{:.2},{:.3},{}\n",
+                self.scenario,
+                self.target_year,
+                self.co2_ppm,
+                self.global_gmst_anomaly_c,
+                b.basin_name,
+                b.lat_deg,
+                b.lon_deg,
+                b.local_warming_c,
+                b.baseline_precip_mm_yr,
+                b.projected_precip_mm_yr,
+                b.baseline_pet_mm_yr,
+                b.projected_pet_mm_yr,
+                b.p_minus_e_mm_yr,
+                b.baseline_aridity_index,
+                b.projected_aridity_index,
+                b.aridity_delta_pct,
+                b.cc_extreme_precip_multiplier,
+                b.drought_tier.as_str(),
+            ));
+        }
+        out
+    }
+
+    pub fn format_table(&self) -> String {
+        let mut out = format!(
+            "=== TerraTwin Hydroclimate Aridity & Clausius-Clapeyron Audit ({}, Year {:.1}, GMST={:+.2}C, Global CC={:.2}x) ===\n",
+            self.scenario, self.target_year, self.global_gmst_anomaly_c, self.global_cc_extreme_multiplier
+        );
+        out.push_str(&format!(
+            "{:<24} {:>7} {:>8} {:>8} {:>8} {:>7} {:>7} {:>12}\n",
+            "River Basin", "dT_loc", "P_mm", "PET_mm", "P-E_mm", "AI", "CC_x", "Tier"
+        ));
+        for b in &self.basins {
+            out.push_str(&format!(
+                "{:<24} {:>+6.2}C {:>8.0} {:>8.0} {:>+8.0} {:>7.3} {:>6.2}x {:>12}\n",
+                b.basin_name,
+                b.local_warming_c,
+                b.projected_precip_mm_yr,
+                b.projected_pet_mm_yr,
+                b.p_minus_e_mm_yr,
+                b.projected_aridity_index,
+                b.cc_extreme_precip_multiplier,
+                b.drought_tier.as_str(),
+            ));
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6242,5 +6524,58 @@ mod tests {
         let parsed: SlrBudgetAuditReport =
             serde_json::from_str(&json).expect("deserialize slr audit");
         assert_eq!(parsed.sites.len(), 10);
+    }
+
+    #[test]
+    fn hydroclimate_aridity_and_cc_scaling_shift_monotonically_across_ssps() {
+        let low = assess_global_hydroclimate_audit(SspScenario::Ssp1_19, 2100.0);
+        let mid = assess_global_hydroclimate_audit(SspScenario::Ssp2_45, 2100.0);
+        let high = assess_global_hydroclimate_audit(SspScenario::Ssp5_85, 2100.0);
+
+        assert_eq!(low.basins.len(), 10);
+        assert_eq!(high.basins.len(), 10);
+        assert!(mid.global_cc_extreme_multiplier > low.global_cc_extreme_multiplier);
+        assert!(high.global_cc_extreme_multiplier > mid.global_cc_extreme_multiplier);
+
+        for (b_lo, b_hi) in low.basins.iter().zip(high.basins.iter()) {
+            assert!(
+                b_hi.projected_pet_mm_yr > b_lo.projected_pet_mm_yr,
+                "PET should increase under SSP5-8.5 at {}",
+                b_lo.basin_name
+            );
+            assert!(
+                b_hi.cc_extreme_precip_multiplier > b_lo.cc_extreme_precip_multiplier,
+                "CC extreme precip multiplier should increase under SSP5-8.5 at {}",
+                b_lo.basin_name
+            );
+        }
+
+        // Subtropical Colorado / SW US dries and decreases in Aridity Index under SSP5-8.5
+        let col_lo = low
+            .basins
+            .iter()
+            .find(|b| b.basin_name.contains("Colorado"))
+            .expect("Colorado basin");
+        let col_hi = high
+            .basins
+            .iter()
+            .find(|b| b.basin_name.contains("Colorado"))
+            .expect("Colorado basin");
+        assert!(col_hi.projected_aridity_index < col_lo.projected_aridity_index);
+        assert!(col_hi.aridity_delta_pct < -15.0);
+        assert!(matches!(
+            col_hi.drought_tier,
+            HydroDroughtTier::Arid | HydroDroughtTier::HyperArid
+        ));
+
+        let all = compare_all_ssp_hydro_audits(2100.0);
+        assert_eq!(all.len(), 5);
+        let csv = high.to_csv();
+        assert_eq!(csv.lines().count(), 11);
+        assert!(csv.contains("Colorado / SW US"));
+        let json = high.to_json_pretty().expect("serialize hydro audit");
+        let parsed: HydroclimateAuditReport =
+            serde_json::from_str(&json).expect("deserialize hydro audit");
+        assert_eq!(parsed.basins.len(), 10);
     }
 }

@@ -28,12 +28,14 @@ use std::time::Duration;
 use terratwin_climate_hub::{
     db::{ClimateDatabase, RetentionPolicy, ZarrCompressionCodec},
     physics::{
-        assess_coastal_slr_site, assess_global_heat_hazards, assess_global_ocean_acidification,
-        assess_global_slr_budget, assess_location_heat_hazard, assess_ocean_site_stress,
-        assess_tipping_points, compare_all_ssp_heat_audits, compare_all_ssp_ocean_audits,
+        assess_coastal_slr_site, assess_global_heat_hazards, assess_global_hydroclimate_audit,
+        assess_global_ocean_acidification, assess_global_slr_budget, assess_hydroclimate_site,
+        assess_location_heat_hazard, assess_ocean_site_stress, assess_tipping_points,
+        compare_all_ssp_heat_audits, compare_all_ssp_hydro_audits, compare_all_ssp_ocean_audits,
         compare_all_ssp_slr_audits, compare_all_ssp_tipping_audits, compare_ssp_pathways,
-        compute_gmsl_budget_components, CoastalFloodRiskTier, MarineEcosystemStressTier,
-        OceanAcidificationAuditReport, SimulationConfig, SlrBudgetAuditReport,
+        compute_gmsl_budget_components, CoastalFloodRiskTier, HydroDroughtTier,
+        HydroclimateAuditReport, MarineEcosystemStressTier, OceanAcidificationAuditReport,
+        SimulationConfig, SlrBudgetAuditReport,
     },
     schema::{HubSchema, SspScenario},
     worker::{run_single_headless_cycle, BackgroundCoordinator},
@@ -267,6 +269,31 @@ enum Commands {
         #[arg(long, default_value_t = 16.0)]
         gumbel_scale_cm: f64,
         /// Audit all 5 IPCC SSP pathways (`SSP1-1.9` through `SSP5-8.5`) across 10 coastal cities
+        #[arg(long, default_value_t = false)]
+        all_ssp: bool,
+        /// Output format (`table`, `json`, or `csv`)
+        #[arg(long, default_value = "table")]
+        format: String,
+        /// Optional output file path (writes stdout when omitted)
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
+
+    /// Audit coupled hydroclimate aridity (UNEP AI = P/PET), evaporative demand & Clausius-Clapeyron extreme precip scaling
+    HydroAudit {
+        /// Target horizon year (1950.0 .. 2100.0)
+        #[arg(long, default_value_t = 2050.0)]
+        year: f64,
+        /// Optional custom latitude (-90 .. 90) paired with --lon
+        #[arg(long)]
+        lat: Option<f64>,
+        /// Optional custom longitude (-180 .. 180) paired with --lat
+        #[arg(long)]
+        lon: Option<f64>,
+        /// Optional baseline annual precipitation (mm/yr) override for custom --lat/--lon site
+        #[arg(long)]
+        precip_mm_yr: Option<f64>,
+        /// Audit all 5 IPCC SSP pathways (`SSP1-1.9` through `SSP5-8.5`) across 10 global river basins
         #[arg(long, default_value_t = false)]
         all_ssp: bool,
         /// Output format (`table`, `json`, or `csv`)
@@ -805,6 +832,95 @@ fn main() -> Result<()> {
                 std::fs::write(out_path, &rendered)?;
                 info!(
                     "Wrote cryosphere & sea-level rise budget audit ({}) to {}",
+                    format,
+                    out_path.display()
+                );
+            } else {
+                println!("{rendered}");
+            }
+            Ok(())
+        }
+
+        Some(Commands::HydroAudit {
+            year,
+            lat,
+            lon,
+            precip_mm_yr,
+            all_ssp,
+            format,
+            output,
+        }) => {
+            let fmt = format.trim().to_ascii_lowercase();
+            let rendered = if let (Some(la), Some(lo)) = (lat, lon) {
+                let st = assess_hydroclimate_site(
+                    "CustomBasin",
+                    la,
+                    lo,
+                    precip_mm_yr,
+                    ssp,
+                    year,
+                );
+                let yr = year.clamp(1950.0, 2100.0);
+                let co2 = ssp.co2_ppm_at_year(yr);
+                let gmst = terratwin_climate_hub::physics::transient_global_warming_c(co2);
+                let rep = HydroclimateAuditReport {
+                    scenario: ssp.code().to_string(),
+                    target_year: yr,
+                    co2_ppm: co2,
+                    global_gmst_anomaly_c: gmst,
+                    global_cc_extreme_multiplier: (0.068 * gmst.max(0.0)).min(3.0).exp(),
+                    arid_or_semiarid_basin_count: usize::from(matches!(
+                        st.drought_tier,
+                        HydroDroughtTier::SemiArid
+                            | HydroDroughtTier::Arid
+                            | HydroDroughtTier::HyperArid
+                    )),
+                    basins: vec![st],
+                };
+                match fmt.as_str() {
+                    "json" => rep.to_json_pretty()?,
+                    "csv" => rep.to_csv(),
+                    _ => rep.format_table(),
+                }
+            } else if all_ssp {
+                let reports = compare_all_ssp_hydro_audits(year);
+                match fmt.as_str() {
+                    "json" => serde_json::to_string_pretty(&reports)?,
+                    "csv" => {
+                        let mut csv = String::from(
+                            "scenario,target_year,co2_ppm,global_gmst_anomaly_c,basin_name,lat_deg,lon_deg,local_warming_c,baseline_precip_mm_yr,projected_precip_mm_yr,baseline_pet_mm_yr,projected_pet_mm_yr,p_minus_e_mm_yr,baseline_aridity_index,projected_aridity_index,aridity_delta_pct,cc_extreme_precip_multiplier,drought_tier\n",
+                        );
+                        for rep in &reports {
+                            let part = rep.to_csv();
+                            if let Some((_, body)) = part.split_once('\n') {
+                                csv.push_str(body);
+                            }
+                        }
+                        csv
+                    }
+                    _ => reports
+                        .iter()
+                        .map(|r| r.format_table())
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                }
+            } else {
+                let rep = assess_global_hydroclimate_audit(ssp, year);
+                match fmt.as_str() {
+                    "json" => rep.to_json_pretty()?,
+                    "csv" => rep.to_csv(),
+                    _ => rep.format_table(),
+                }
+            };
+            if let Some(ref out_path) = output {
+                if let Some(parent) = out_path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                }
+                std::fs::write(out_path, &rendered)?;
+                info!(
+                    "Wrote hydroclimate aridity & Clausius-Clapeyron audit ({}) to {}",
                     format,
                     out_path.display()
                 );

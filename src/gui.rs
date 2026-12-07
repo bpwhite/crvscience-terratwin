@@ -40,14 +40,15 @@ use crate::interp::{
     PressureExtrema,
 };
 use crate::physics::{
-    assess_coastal_slr_site, assess_global_heat_hazards, assess_global_ocean_acidification,
-    assess_global_slr_budget, assess_location_heat_hazard, assess_ocean_site_stress,
-    assess_tipping_points, compare_ssp_pathways, compute_gmsl_budget_components,
+    assess_coastal_slr_site, assess_global_heat_hazards, assess_global_hydroclimate_audit,
+    assess_global_ocean_acidification, assess_global_slr_budget, assess_hydroclimate_site,
+    assess_location_heat_hazard, assess_ocean_site_stress, assess_tipping_points,
+    compare_ssp_pathways, compute_gmsl_budget_components,
     compute_land_cryosphere_profile_from_grids_at_doy, compute_ocean_ctd_profile_from_grids,
-    compute_vertical_sounding_from_grids, CoastalFloodRiskTier, MarineEcosystemStressTier,
-    elevation_slope_m_per_deg, regional_cmip6_delta_t_c, snapshot_regional_delta_t_c,
-    synthetic_planetary_elevation_m, ClimateRegion, HeatHazardTier, LandCryosphereProfile,
-    SimulationConfig, TippingStatus,
+    compute_vertical_sounding_from_grids, elevation_slope_m_per_deg, regional_cmip6_delta_t_c,
+    snapshot_regional_delta_t_c, synthetic_planetary_elevation_m, ClimateRegion,
+    CoastalFloodRiskTier, HeatHazardTier, HydroDroughtTier, LandCryosphereProfile,
+    MarineEcosystemStressTier, SimulationConfig, TippingStatus,
 };
 use crate::schema::{HubSchema, SspScenario};
 use crate::worker::{RunningWorkers, TelemetrySnapshot};
@@ -1115,6 +1116,41 @@ impl TerraTwinGuiApp {
         }
     }
 
+    fn export_hydro_audit_file(&mut self, as_csv: bool) {
+        let report = assess_global_hydroclimate_audit(self.sim_cfg.scenario, self.ssp_compare_year);
+        let ext = if as_csv { "csv" } else { "json" };
+        let filter_name = if as_csv { "CSV Table" } else { "JSON Report" };
+        if let Some(out_file) = rfd::FileDialog::new()
+            .set_title("Export Hydroclimate Aridity & Clausius-Clapeyron Audit")
+            .add_filter(filter_name, &[ext])
+            .set_file_name(format!(
+                "terratwin_hydro_audit_{}_{:.0}.{ext}",
+                self.sim_cfg.scenario.code(),
+                report.target_year
+            ))
+            .save_file()
+        {
+            let content = if as_csv {
+                Ok(report.to_csv())
+            } else {
+                report.to_json_pretty()
+            };
+            match content.and_then(|body| Ok(std::fs::write(&out_file, body)?)) {
+                Ok(()) => {
+                    self.export_status_msg = format!(
+                        "Hydro audit {} ({}) -> {}",
+                        ext.to_ascii_uppercase(),
+                        report.scenario,
+                        out_file.display()
+                    );
+                }
+                Err(e) => {
+                    self.export_status_msg = format!("Hydro audit export failed: {e}");
+                }
+            }
+        }
+    }
+
     fn apply_palette_command(&mut self, cmd: &PaletteAction) {
         let schema = self.workers.coordinator.schema().clone();
         match cmd {
@@ -1205,6 +1241,12 @@ impl TerraTwinGuiApp {
             }
             PaletteAction::ExportSlrAuditJson => {
                 self.export_slr_audit_file(false);
+            }
+            PaletteAction::ExportHydroAuditCsv => {
+                self.export_hydro_audit_file(true);
+            }
+            PaletteAction::ExportHydroAuditJson => {
+                self.export_hydro_audit_file(false);
             }
             PaletteAction::ExportVisibleZarr => {
                 let (plat, plon) = self.pinned_coord;
@@ -1454,6 +1496,18 @@ impl TerraTwinGuiApp {
                 title: "Export Cryosphere & Sea-Level Rise Budget Audit JSON".into(),
                 subtitle: format!("Save structured steric/glacier/GrIS/AIS sea-level rise JSON report for {} ({:.0})", self.sim_cfg.scenario.code(), self.ssp_compare_year),
                 action: PaletteAction::ExportSlrAuditJson,
+            },
+            PaletteEntry {
+                category: "Export",
+                title: "Export Hydroclimate Aridity & Clausius-Clapeyron Audit CSV".into(),
+                subtitle: format!("Save 10-basin UNEP Aridity Index, PET, P-E & CC extreme precip CSV for {} ({:.0})", self.sim_cfg.scenario.code(), self.ssp_compare_year),
+                action: PaletteAction::ExportHydroAuditCsv,
+            },
+            PaletteEntry {
+                category: "Export",
+                title: "Export Hydroclimate Aridity & Clausius-Clapeyron Audit JSON".into(),
+                subtitle: format!("Save structured 10-basin hydroclimate & drought-stress JSON report for {} ({:.0})", self.sim_cfg.scenario.code(), self.ssp_compare_year),
+                action: PaletteAction::ExportHydroAuditJson,
             },
             PaletteEntry {
                 category: "Export",
@@ -2134,6 +2188,7 @@ impl TerraTwinGuiApp {
                     let mut export_heat_fmt: Option<bool> = None;
                     let mut export_ocean_fmt: Option<bool> = None;
                     let mut export_slr_fmt: Option<bool> = None;
+                    let mut export_hydro_fmt: Option<bool> = None;
                     ui.horizontal(|ui| {
                         if ui.small_button("Export SSP JSON...").clicked() {
                             export_ssp_fmt = Some(false);
@@ -2343,6 +2398,53 @@ impl TerraTwinGuiApp {
                         }
                     });
 
+                    ui.separator();
+                    let pin_hydro = assess_hydroclimate_site(
+                        "PinnedCoord",
+                        plat,
+                        plon,
+                        None,
+                        self.sim_cfg.scenario,
+                        self.ssp_compare_year,
+                    );
+                    let hydro_col = match pin_hydro.drought_tier {
+                        HydroDroughtTier::Humid => Color32::from_rgb(56, 189, 248),
+                        HydroDroughtTier::DrySubHumid => Color32::from_rgb(163, 230, 53),
+                        HydroDroughtTier::SemiArid => Color32::from_rgb(251, 191, 36),
+                        HydroDroughtTier::Arid => Color32::from_rgb(251, 146, 60),
+                        HydroDroughtTier::HyperArid => Color32::from_rgb(248, 113, 113),
+                    };
+                    ui.strong(format!(
+                        "Hydroclimate Aridity & CC Scaling ({:.0})",
+                        self.ssp_compare_year
+                    ));
+                    ui.small(format!(
+                        "P {:.0} mm | PET {:.0} mm | P-E {:+.0} mm | CC Extreme {:.2}x",
+                        pin_hydro.projected_precip_mm_yr,
+                        pin_hydro.projected_pet_mm_yr,
+                        pin_hydro.p_minus_e_mm_yr,
+                        pin_hydro.cc_extreme_precip_multiplier
+                    ));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.small(format!(
+                            "UNEP AI {:.3} ({:+.1}% vs baseline)",
+                            pin_hydro.projected_aridity_index, pin_hydro.aridity_delta_pct
+                        ));
+                        ui.small(
+                            egui::RichText::new(pin_hydro.drought_tier.as_str())
+                                .color(hydro_col)
+                                .strong(),
+                        );
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.small_button("Export Hydro JSON...").clicked() {
+                            export_hydro_fmt = Some(false);
+                        }
+                        if ui.small_button("Export Hydro CSV...").clicked() {
+                            export_hydro_fmt = Some(true);
+                        }
+                    });
+
                     if self.transect_points.len() == 2 {
                         ui.separator();
                         let (a_la, a_lon) = self.transect_points[0];
@@ -2398,6 +2500,9 @@ impl TerraTwinGuiApp {
                     }
                     if let Some(as_csv) = export_slr_fmt {
                         self.export_slr_audit_file(as_csv);
+                    }
+                    if let Some(as_csv) = export_hydro_fmt {
+                        self.export_hydro_audit_file(as_csv);
                     }
                     ui.horizontal_wrapped(|ui| {
                         if ui.button("Export Zarr v3 Store...").clicked() {
@@ -4640,6 +4745,8 @@ enum PaletteAction {
     ExportOceanAuditJson,
     ExportSlrAuditCsv,
     ExportSlrAuditJson,
+    ExportHydroAuditCsv,
+    ExportHydroAuditJson,
     ExportVisibleZarr,
 }
 
